@@ -1,11 +1,11 @@
 [package]
 name = "horizon-rust-optimizer"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
 publish = false
-description = "Parallel hidden-face culling and fast frustum culling for Horizon (Minecraft in Rust)"
+description = "Parallel face culling, greedy meshing, mesh caching, packed vertices and frustum culling for Horizon (Minecraft in Rust)"
 
 [lib]
 # This exact source is also injected into Horizon as `crate::game::horizon_rust_optimizer`

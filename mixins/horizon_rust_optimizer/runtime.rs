@@ -7,7 +7,10 @@
 // Layout:
 //   section   16x16x16 chunk sections, faces, neighbours, block opacity table
 //   face_cull parallel hidden-face / occlusion culling (rayon)
-//   frustum   fast AABB-vs-frustum culling (glam)
+//   frustum   fast AABB-vs-frustum culling (glam; ZeroToOne, MinusOneToOne and ReversedZ depth)
+//   greedy_mesh  parallel greedy meshing: coplanar faces of one block + light become one quad
+//   vertex_pack  one u64 per vertex (bit-packed) + 16-bit indices + camera-relative offsets
+//   mesh_cache   position + version + mode -> finished mesh, LRU, invalidated on block edits
 //   config    the ON/OFF options shown in Options > Mods
 //   stats     per-frame counters shown on the HUD
 //   engine    the facade the mixin hooks and the mesher call (dedicated rayon pool, honours the options)
@@ -19,9 +22,9 @@ use std::time::Duration;
 
 pub const ID: &str = "horizon_rust_optimizer";
 pub const NAME: &str = "Horizon Rust Optimizer";
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "2.0.0";
 pub const DESCRIPTION: &str =
-    "Parallel hidden-face culling and fast frustum culling for chunk rendering.";
+    "Parallel face culling, greedy meshing, mesh caching, packed vertices and frustum culling.";
 pub const AUTHOR: &str = "Horizon Rust Optimizer contributors";
 
 // The mod's keys, as Options > Mods lists them: name, label, default key.
@@ -411,6 +414,8 @@ pub mod frustum {
     pub enum DepthRange {
         ZeroToOne,
         MinusOneToOne,
+        // Reversed-Z (near = 1, far = 0), as Horizon's camera uses; works with an infinite far plane.
+        ReversedZ,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,11 +435,12 @@ pub mod frustum {
         // Gribb-Hartmann plane extraction from projection * view.
         pub fn from_view_proj(view_proj: Mat4, depth: DepthRange) -> Self {
             let (r0, r1, r2, r3) = (view_proj.row(0), view_proj.row(1), view_proj.row(2), view_proj.row(3));
-            let near = match depth {
-                DepthRange::ZeroToOne => r2,
-                DepthRange::MinusOneToOne => r3 + r2,
+            let (near, far) = match depth {
+                DepthRange::ZeroToOne => (r2, r3 - r2),
+                DepthRange::MinusOneToOne => (r3 + r2, r3 - r2),
+                DepthRange::ReversedZ => (r3 - r2, r2),
             };
-            let raw = [r3 + r0, r3 - r0, r3 + r1, r3 - r1, near, r3 - r2];
+            let raw = [r3 + r0, r3 - r0, r3 + r1, r3 - r1, near, far];
             let planes = raw.map(|p| {
                 let len = p.truncate().length();
                 if len > f32::EPSILON { p / len } else { p }
@@ -518,6 +524,8 @@ pub mod config {
     pub const FRUSTUM_CULLING: usize = 1;
     pub const PARALLEL: usize = 2;
     pub const HUD: usize = 3;
+    pub const GREEDY_MESHING: usize = 4;
+    pub const MESH_CACHING: usize = 5;
 
     // (key kept in the settings file, label on the button). The index is the option's number.
     pub const TOGGLES: &[(&str, &str)] = &[
@@ -525,6 +533,8 @@ pub mod config {
         ("frustum_culling", "Frustum culling"),
         ("parallel", "Parallel processing"),
         ("hud", "Statistics HUD"),
+        ("greedy_meshing", "Greedy meshing"),
+        ("mesh_caching", "Mesh caching"),
     ];
 
     const ALL: u8 = (1u8 << TOGGLES.len()) - 1;
@@ -577,8 +587,10 @@ pub mod stats {
     use super::{AtomicU64, Duration, Ordering};
 
     // Collected during a frame, moved to LAST_* by `roll` at the frame's end.
-    static ACC: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-    static LAST: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    // 0 sections tested, 1 culled, 2 faces possible, 3 hidden, 4 faces before merging, 5 quads after, 6 cache hits, 7 misses.
+    const ZERO: AtomicU64 = AtomicU64::new(0);
+    static ACC: [AtomicU64; 8] = [ZERO; 8];
+    static LAST: [AtomicU64; 8] = [ZERO; 8];
     static FRAME_EMA_US: AtomicU64 = AtomicU64::new(0);
 
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -587,6 +599,10 @@ pub mod stats {
         pub sections_culled: u64,
         pub faces_possible: u64,
         pub faces_hidden: u64,
+        pub quads_source: u64,
+        pub quads_merged: u64,
+        pub cache_hits: u64,
+        pub cache_misses: u64,
         pub frame_ms: f32,
     }
 
@@ -598,6 +614,16 @@ pub mod stats {
     pub fn record_faces(possible: u64, hidden: u64) {
         ACC[2].fetch_add(possible, Ordering::Relaxed);
         ACC[3].fetch_add(hidden, Ordering::Relaxed);
+    }
+
+    pub fn record_quads(source: u64, merged: u64) {
+        ACC[4].fetch_add(source, Ordering::Relaxed);
+        ACC[5].fetch_add(merged, Ordering::Relaxed);
+    }
+
+    pub fn record_cache(hits: u64, misses: u64) {
+        ACC[6].fetch_add(hits, Ordering::Relaxed);
+        ACC[7].fetch_add(misses, Ordering::Relaxed);
     }
 
     // Smoothed frame time (exponential average, 1/16 weight).
@@ -625,6 +651,10 @@ pub mod stats {
             sections_culled: LAST[1].load(Ordering::Relaxed),
             faces_possible: LAST[2].load(Ordering::Relaxed),
             faces_hidden: LAST[3].load(Ordering::Relaxed),
+            quads_source: LAST[4].load(Ordering::Relaxed),
+            quads_merged: LAST[5].load(Ordering::Relaxed),
+            cache_hits: LAST[6].load(Ordering::Relaxed),
+            cache_misses: LAST[7].load(Ordering::Relaxed),
             frame_ms: FRAME_EMA_US.load(Ordering::Relaxed) as f32 / 1000.0,
         }
     }
@@ -635,15 +665,663 @@ pub mod stats {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Greedy meshing (merges coplanar faces of the same block + light into big quads)
+// ---------------------------------------------------------------------------------------------
+pub mod greedy_mesh {
+    use super::face_cull::{self, Execution, FaceMask};
+    use super::section::{index, BlockId, BlockProps, Face, Neighbors, Section, AREA, SIZE, VOLUME};
+    use rayon::prelude::*;
+
+    // A merged face. (x, y, z) is the block holding the quad's minimum (u, v) corner; the quad
+    // covers `w` blocks along the face's u axis and `h` blocks along its v axis.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Quad {
+        pub x: u8,
+        pub y: u8,
+        pub z: u8,
+        pub face: Face,
+        pub w: u8,
+        pub h: u8,
+        pub block: BlockId,
+        pub light: u8,
+    }
+
+    // (normal axis, u axis, v axis) per face, chosen so that u x v = +normal (axes: 0 = X, 1 = Y, 2 = Z).
+    pub const fn axes(face: Face) -> (usize, usize, usize) {
+        match face {
+            Face::NegX | Face::PosX => (0, 1, 2),
+            Face::NegY | Face::PosY => (1, 2, 0),
+            Face::NegZ | Face::PosZ => (2, 0, 1),
+        }
+    }
+
+    pub const fn is_positive(face: Face) -> bool {
+        matches!(face, Face::PosX | Face::PosY | Face::PosZ)
+    }
+
+    // Corner order (u, v): (0,0) (1,0) (1,1) (0,1).
+    const CORNERS: [[u8; 2]; 4] = [[0, 0], [1, 0], [1, 1], [0, 1]];
+
+    impl Quad {
+        // Section-local corner positions, 0..=16 per axis (a face on the +side sits on the next block line).
+        pub fn corners(&self) -> [[u8; 3]; 4] {
+            let (n, ua, va) = axes(self.face);
+            let mut base = [self.x, self.y, self.z];
+            if is_positive(self.face) {
+                base[n] += 1;
+            }
+            CORNERS.map(|[cu, cv]| {
+                let mut c = base;
+                c[ua] += cu * self.w;
+                c[va] += cv * self.h;
+                c
+            })
+        }
+
+        // Texture coordinates in block units (0..=16): the texture repeats once per block.
+        pub fn uvs(&self) -> [[u8; 2]; 4] {
+            CORNERS.map(|[cu, cv]| [cu * self.w, cv * self.h])
+        }
+
+        pub fn area(&self) -> u32 {
+            self.w as u32 * self.h as u32
+        }
+    }
+
+    // Triangle indices of the quad whose first vertex is `base` (counter-clockwise seen from outside).
+    pub const fn quad_indices(face: Face, base: u32) -> [u32; 6] {
+        if is_positive(face) {
+            [base, base + 1, base + 2, base, base + 2, base + 3]
+        } else {
+            [base, base + 2, base + 1, base, base + 3, base + 2]
+        }
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub struct GreedyMesh {
+        pub quads: Vec<Quad>,
+        // Visible faces before merging (what plain face culling would have drawn).
+        pub source_faces: u32,
+    }
+
+    impl GreedyMesh {
+        pub fn quad_count(&self) -> u32 {
+            self.quads.len() as u32
+        }
+
+        pub fn vertex_count(&self) -> u32 {
+            self.quad_count() * 4
+        }
+
+        pub fn index_count(&self) -> u32 {
+            self.quad_count() * 6
+        }
+
+        pub fn saved_vertices(&self) -> u32 {
+            (self.source_faces * 4).saturating_sub(self.vertex_count())
+        }
+
+        // One 1x1 quad per visible face: the result of plain face culling, in the same format.
+        pub fn from_faces(mask: &FaceMask, section: &Section, light: Option<&[u8]>) -> Self {
+            let light = valid_light(light);
+            let mut quads = Vec::with_capacity(mask.visible_faces as usize);
+            for (i, &bits) in mask.bits().iter().enumerate() {
+                if bits == 0 {
+                    continue;
+                }
+                let (x, z, y) = (i & 15, (i >> 4) & 15, i >> 8);
+                for face in Face::ALL {
+                    if bits & face.bit() != 0 {
+                        quads.push(Quad {
+                            x: x as u8,
+                            y: y as u8,
+                            z: z as u8,
+                            face,
+                            w: 1,
+                            h: 1,
+                            block: section.blocks()[i],
+                            light: face_light(light, face, x, y, z),
+                        });
+                    }
+                }
+            }
+            Self { quads, source_faces: mask.visible_faces }
+        }
+    }
+
+    // One section to mesh with everything the mesher needs.
+    pub struct MeshJob<'a> {
+        pub pos: [i32; 3],
+        pub section: &'a Section,
+        pub neighbors: Neighbors<'a>,
+        // Optional packed light per block (4096 bytes, same indexing as the blocks): sky << 4 | block.
+        pub light: Option<&'a [u8]>,
+        // The chunk's update counter (bumped on every edit of it and of its neighbours' borders).
+        // None: the cache derives a content hash instead (slower, always correct).
+        pub version: Option<u64>,
+    }
+
+    fn valid_light(light: Option<&[u8]>) -> Option<&[u8]> {
+        light.filter(|l| l.len() == VOLUME)
+    }
+
+    // The light a face receives: the block in front of it (own block at a section border).
+    #[inline(always)]
+    fn face_light(light: Option<&[u8]>, face: Face, x: usize, y: usize, z: usize) -> u8 {
+        let Some(l) = light else {
+            return 0;
+        };
+        let [dx, dy, dz] = face.offset();
+        let (nx, ny, nz) = (x as i32 + dx, y as i32 + dy, z as i32 + dz);
+        let size = SIZE as i32;
+        if (0..size).contains(&nx) && (0..size).contains(&ny) && (0..size).contains(&nz) {
+            l[index(nx as usize, ny as usize, nz as usize)]
+        } else {
+            l[index(x, y, z)]
+        }
+    }
+
+    #[inline(always)]
+    fn cell(n: usize, ua: usize, va: usize, d: usize, u: usize, v: usize) -> [usize; 3] {
+        let mut p = [0usize; 3];
+        p[n] = d;
+        p[ua] = u;
+        p[va] = v;
+        p
+    }
+
+    const KEY_VALID: u32 = 1 << 24;
+
+    // Merges one 16x16 slice of one face direction.
+    fn mesh_slice(section: &Section, mask: &FaceMask, light: Option<&[u8]>, face: Face, d: usize, out: &mut Vec<Quad>) {
+        let (n, ua, va) = axes(face);
+        // Cell key: valid flag | light << 16 | block id. 0 = no face here (or already merged).
+        let mut cells = [0u32; AREA];
+        let mut any = false;
+        for v in 0..SIZE {
+            for u in 0..SIZE {
+                let [x, y, z] = cell(n, ua, va, d, u, v);
+                if mask.faces_at(x, y, z) & face.bit() != 0 {
+                    let id = section.get(x, y, z) as u32;
+                    cells[v * SIZE + u] = KEY_VALID | ((face_light(light, face, x, y, z) as u32) << 16) | id;
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            return;
+        }
+        for v in 0..SIZE {
+            let mut u = 0;
+            while u < SIZE {
+                let key = cells[v * SIZE + u];
+                if key == 0 {
+                    u += 1;
+                    continue;
+                }
+                let mut w = 1;
+                while u + w < SIZE && cells[v * SIZE + u + w] == key {
+                    w += 1;
+                }
+                let mut h = 1;
+                'grow: while v + h < SIZE {
+                    for k in 0..w {
+                        if cells[(v + h) * SIZE + u + k] != key {
+                            break 'grow;
+                        }
+                    }
+                    h += 1;
+                }
+                for dv in 0..h {
+                    for du in 0..w {
+                        cells[(v + dv) * SIZE + u + du] = 0;
+                    }
+                }
+                let [x, y, z] = cell(n, ua, va, d, u, v);
+                out.push(Quad {
+                    x: x as u8,
+                    y: y as u8,
+                    z: z as u8,
+                    face,
+                    w: w as u8,
+                    h: h as u8,
+                    block: (key & 0xFFFF) as BlockId,
+                    light: ((key >> 16) & 0xFF) as u8,
+                });
+                u += w;
+            }
+        }
+    }
+
+    // Greedy meshing from an already computed face mask: 6 faces x 16 slices = 96 independent tasks.
+    pub fn mesh_from_mask(section: &Section, mask: &FaceMask, light: Option<&[u8]>, execution: Execution) -> GreedyMesh {
+        if mask.is_empty() {
+            return GreedyMesh::default();
+        }
+        let light = valid_light(light);
+        let task = |t: usize| {
+            let mut quads = Vec::new();
+            mesh_slice(section, mask, light, Face::ALL[t / SIZE], t % SIZE, &mut quads);
+            quads
+        };
+        let tasks = Face::ALL.len() * SIZE;
+        let quads: Vec<Quad> = match execution {
+            Execution::Sequential => (0..tasks).flat_map(&task).collect(),
+            Execution::Parallel => {
+                let parts: Vec<Vec<Quad>> = (0..tasks).into_par_iter().map(&task).collect();
+                parts.into_iter().flatten().collect()
+            }
+        };
+        GreedyMesh { quads, source_faces: mask.visible_faces }
+    }
+
+    // Culls hidden faces (when `cull`) and merges what is left.
+    pub fn mesh_section(
+        section: &Section,
+        nb: &Neighbors<'_>,
+        props: &BlockProps,
+        light: Option<&[u8]>,
+        cull: bool,
+        execution: Execution,
+    ) -> GreedyMesh {
+        let mask = if cull {
+            face_cull::compute_mask(section, nb, props, execution)
+        } else {
+            FaceMask::all_visible(section)
+        };
+        mesh_from_mask(section, &mask, light, execution)
+    }
+
+    // Many sections at once: one rayon task per section.
+    pub fn mesh_sections(jobs: &[MeshJob<'_>], props: &BlockProps, cull: bool) -> Vec<GreedyMesh> {
+        jobs.par_iter()
+            .map(|job| mesh_section(job.section, &job.neighbors, props, job.light, cull, Execution::Sequential))
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compact vertex packing (one u64 per vertex instead of ~40 bytes of f32)
+// ---------------------------------------------------------------------------------------------
+pub mod vertex_pack {
+    use super::greedy_mesh::{quad_indices, GreedyMesh, Quad};
+
+    // u64 layout (little endian; in the shader lo = bits 0..32, hi = bits 32..64):
+    //   0..5 x   5..10 y   10..15 z      section-local position, 0..=16
+    //   15..18 face   18..20 corner      Face as u8, quad corner 0..3
+    //   20..25 u   25..30 v              texture repeat in blocks, 0..=16
+    //   30..38 light                     sky << 4 | block
+    //   38..54 block id                  54..64 reserved (0)
+    pub const STRIDE_BYTES: usize = 8;
+    // What an unpacked vertex costs (pos 3 x f32, uv 2 x f32, normal 3 x f32, light f32, id u32 ...).
+    pub const LEGACY_STRIDE_BYTES: usize = 40;
+    // wgpu: VertexFormat::Uint32x2 at shader location 0.
+    pub const WGSL_UNPACK: &str = "struct PackedVertex { pos: vec3<f32>, face: u32, corner: u32, uv: vec2<f32>, light: u32, block: u32 };\n\
+fn unpack_vertex(lo: u32, hi: u32) -> PackedVertex {\n\
+    var v: PackedVertex;\n\
+    v.pos = vec3<f32>(f32(lo & 31u), f32((lo >> 5u) & 31u), f32((lo >> 10u) & 31u));\n\
+    v.face = (lo >> 15u) & 7u;\n\
+    v.corner = (lo >> 18u) & 3u;\n\
+    v.uv = vec2<f32>(f32((lo >> 20u) & 31u), f32((lo >> 25u) & 31u));\n\
+    v.light = ((lo >> 30u) & 3u) | ((hi & 63u) << 2u);\n\
+    v.block = (hi >> 6u) & 65535u;\n\
+    return v;\n\
+}\n";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Vertex {
+        pub pos: [u8; 3],
+        pub face: u8,
+        pub corner: u8,
+        pub uv: [u8; 2],
+        pub light: u8,
+        pub block: u16,
+    }
+
+    const fn field(value: u64, bits: u32, shift: u32) -> u64 {
+        (value & ((1u64 << bits) - 1)) << shift
+    }
+
+    const fn take(packed: u64, bits: u32, shift: u32) -> u64 {
+        (packed >> shift) & ((1u64 << bits) - 1)
+    }
+
+    pub const fn pack(v: Vertex) -> u64 {
+        field(v.pos[0] as u64, 5, 0)
+            | field(v.pos[1] as u64, 5, 5)
+            | field(v.pos[2] as u64, 5, 10)
+            | field(v.face as u64, 3, 15)
+            | field(v.corner as u64, 2, 18)
+            | field(v.uv[0] as u64, 5, 20)
+            | field(v.uv[1] as u64, 5, 25)
+            | field(v.light as u64, 8, 30)
+            | field(v.block as u64, 16, 38)
+    }
+
+    pub const fn unpack(bits: u64) -> Vertex {
+        Vertex {
+            pos: [take(bits, 5, 0) as u8, take(bits, 5, 5) as u8, take(bits, 5, 10) as u8],
+            face: take(bits, 3, 15) as u8,
+            corner: take(bits, 2, 18) as u8,
+            uv: [take(bits, 5, 20) as u8, take(bits, 5, 25) as u8],
+            light: take(bits, 8, 30) as u8,
+            block: take(bits, 16, 38) as u16,
+        }
+    }
+
+    pub fn pack_quad(q: &Quad) -> [u64; 4] {
+        let (corners, uvs) = (q.corners(), q.uvs());
+        let mut out = [0u64; 4];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = pack(Vertex {
+                pos: corners[i],
+                face: q.face as u8,
+                corner: i as u8,
+                uv: uvs[i],
+                light: q.light,
+                block: q.block,
+            });
+        }
+        out
+    }
+
+    // 32-bit variant for terrain whose block id / uv come from per-quad data:
+    //   0..5 x  5..10 y  10..15 z  15..18 face  18..20 corner  20..28 light
+    pub const fn pack_compact(pos: [u8; 3], face: u8, corner: u8, light: u8) -> u32 {
+        (field(pos[0] as u64, 5, 0)
+            | field(pos[1] as u64, 5, 5)
+            | field(pos[2] as u64, 5, 10)
+            | field(face as u64, 3, 15)
+            | field(corner as u64, 2, 18)
+            | field(light as u64, 8, 20)) as u32
+    }
+
+    pub const fn unpack_compact(bits: u32) -> ([u8; 3], u8, u8, u8) {
+        let b = bits as u64;
+        (
+            [take(b, 5, 0) as u8, take(b, 5, 5) as u8, take(b, 5, 10) as u8],
+            take(b, 3, 15) as u8,
+            take(b, 2, 18) as u8,
+            take(b, 8, 20) as u8,
+        )
+    }
+
+    // Camera-relative origin of a section: (section * 16 - camera) computed in f64, then narrowed,
+    // so far-away worlds keep full precision. Add it to the unpacked position in the vertex shader;
+    // depth is untouched, so Reversed-Z projections keep working.
+    pub fn section_offset(section_pos: [i32; 3], camera: [f64; 3]) -> [f32; 3] {
+        [
+            (section_pos[0] as f64 * 16.0 - camera[0]) as f32,
+            (section_pos[1] as f64 * 16.0 - camera[1]) as f32,
+            (section_pos[2] as f64 * 16.0 - camera[2]) as f32,
+        ]
+    }
+
+    // 16-bit indices when the section has at most 65536 vertices (almost always), else 32-bit.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Indices {
+        U16(Vec<u16>),
+        U32(Vec<u32>),
+    }
+
+    impl Default for Indices {
+        fn default() -> Self {
+            Indices::U16(Vec::new())
+        }
+    }
+
+    impl Indices {
+        pub fn len(&self) -> usize {
+            match self {
+                Indices::U16(v) => v.len(),
+                Indices::U32(v) => v.len(),
+            }
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.len() == 0
+        }
+
+        pub fn is_u16(&self) -> bool {
+            matches!(self, Indices::U16(_))
+        }
+
+        pub fn stride(&self) -> usize {
+            if self.is_u16() { 2 } else { 4 }
+        }
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct PackedMesh {
+        pub vertices: Vec<u64>,
+        pub indices: Indices,
+    }
+
+    impl PackedMesh {
+        pub fn is_empty(&self) -> bool {
+            self.vertices.is_empty()
+        }
+
+        pub fn vertex_count(&self) -> u32 {
+            self.vertices.len() as u32
+        }
+
+        pub fn index_count(&self) -> u32 {
+            self.indices.len() as u32
+        }
+
+        // Bytes this mesh occupies in VRAM.
+        pub fn vram_bytes(&self) -> usize {
+            self.vertices.len() * STRIDE_BYTES + self.indices.len() * self.indices.stride()
+        }
+
+        // Bytes the same geometry costs in the unpacked vertex format with 32-bit indices.
+        pub fn legacy_bytes(&self) -> usize {
+            self.vertices.len() * LEGACY_STRIDE_BYTES + self.indices.len() * 4
+        }
+
+        // Little-endian bytes for `queue.write_buffer` (vertex buffer: Uint32x2).
+        pub fn vertex_bytes(&self) -> Vec<u8> {
+            self.vertices.iter().flat_map(|v| v.to_le_bytes()).collect()
+        }
+
+        // Little-endian bytes of the index buffer (wgpu::IndexFormat::Uint16 when `is_u16`).
+        pub fn index_bytes(&self) -> Vec<u8> {
+            match &self.indices {
+                Indices::U16(v) => v.iter().flat_map(|i| i.to_le_bytes()).collect(),
+                Indices::U32(v) => v.iter().flat_map(|i| i.to_le_bytes()).collect(),
+            }
+        }
+    }
+
+    pub fn pack_mesh(mesh: &GreedyMesh) -> PackedMesh {
+        let mut vertices: Vec<u64> = Vec::with_capacity(mesh.quads.len() * 4);
+        let mut indices: Vec<u32> = Vec::with_capacity(mesh.quads.len() * 6);
+        for q in &mesh.quads {
+            let base = vertices.len() as u32;
+            vertices.extend_from_slice(&pack_quad(q));
+            indices.extend_from_slice(&quad_indices(q.face, base));
+        }
+        let indices = if vertices.len() <= 65536 {
+            Indices::U16(indices.iter().map(|&i| i as u16).collect())
+        } else {
+            Indices::U32(indices)
+        };
+        PackedMesh { vertices, indices }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chunk mesh cache
+// ---------------------------------------------------------------------------------------------
+pub mod mesh_cache {
+    use super::greedy_mesh::MeshJob;
+    use super::section::{Face, Section};
+    use super::vertex_pack::PackedMesh;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    pub type ChunkPos = [i32; 3];
+
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+    struct Entry {
+        version: u64,
+        mode: u8,
+        mesh: Arc<PackedMesh>,
+        used: u64,
+    }
+
+    // Section position + version + meshing mode -> finished mesh. A static chunk is meshed once;
+    // an edit changes its version (or is reported with `invalidate_block`) and only then it is rebuilt.
+    pub struct MeshCache {
+        map: HashMap<ChunkPos, Entry>,
+        capacity: usize,
+        tick: u64,
+        pub hits: u64,
+        pub misses: u64,
+    }
+
+    impl MeshCache {
+        pub fn new(capacity: usize) -> Self {
+            Self { map: HashMap::new(), capacity: capacity.max(1), tick: 0, hits: 0, misses: 0 }
+        }
+
+        pub fn len(&self) -> usize {
+            self.map.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.map.is_empty()
+        }
+
+        pub fn clear(&mut self) {
+            self.map.clear();
+        }
+
+        // The cached mesh when position, version and mode all match; a stale entry is dropped.
+        pub fn get(&mut self, pos: ChunkPos, version: u64, mode: u8) -> Option<Arc<PackedMesh>> {
+            self.tick += 1;
+            let tick = self.tick;
+            let found = self.map.get_mut(&pos).map(|e| {
+                if e.version == version && e.mode == mode {
+                    e.used = tick;
+                    Some(Arc::clone(&e.mesh))
+                } else {
+                    None
+                }
+            });
+            match found {
+                Some(Some(mesh)) => {
+                    self.hits += 1;
+                    Some(mesh)
+                }
+                Some(None) => {
+                    self.map.remove(&pos);
+                    self.misses += 1;
+                    None
+                }
+                None => {
+                    self.misses += 1;
+                    None
+                }
+            }
+        }
+
+        pub fn insert(&mut self, pos: ChunkPos, version: u64, mode: u8, mesh: Arc<PackedMesh>) {
+            self.tick += 1;
+            self.map.insert(pos, Entry { version, mode, mesh, used: self.tick });
+            if self.map.len() > self.capacity {
+                self.evict();
+            }
+        }
+
+        // Drops the least recently used eighth of the cache.
+        fn evict(&mut self) {
+            let keep = self.capacity - self.capacity / 8;
+            let excess = self.map.len().saturating_sub(keep);
+            let mut order: Vec<(u64, ChunkPos)> = self.map.iter().map(|(k, e)| (e.used, *k)).collect();
+            order.sort_unstable();
+            for (_, key) in order.into_iter().take(excess) {
+                self.map.remove(&key);
+            }
+        }
+
+        pub fn invalidate(&mut self, pos: ChunkPos) -> bool {
+            self.map.remove(&pos).is_some()
+        }
+
+        // The section and its six neighbours (their border faces depend on it).
+        pub fn invalidate_around(&mut self, pos: ChunkPos) -> usize {
+            let mut removed = self.invalidate(pos) as usize;
+            for face in Face::ALL {
+                let [dx, dy, dz] = face.offset();
+                removed += self.invalidate([pos[0] + dx, pos[1] + dy, pos[2] + dz]) as usize;
+            }
+            removed
+        }
+
+        // A block was broken or placed at world coordinates `block`: its section is rebuilt, and so
+        // are the neighbouring sections when the block sits on a border.
+        pub fn invalidate_block(&mut self, block: [i32; 3]) -> usize {
+            let pos = block.map(|v| v.div_euclid(16));
+            let local = block.map(|v| v.rem_euclid(16));
+            let mut removed = self.invalidate(pos) as usize;
+            for axis in 0..3 {
+                for (edge, step) in [(0, -1), (15, 1)] {
+                    if local[axis] == edge {
+                        let mut other = pos;
+                        other[axis] += step;
+                        removed += self.invalidate(other) as usize;
+                    }
+                }
+            }
+            removed
+        }
+    }
+
+    pub fn hash_bytes(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(OFFSET, |h, &b| (h ^ b as u64).wrapping_mul(PRIME))
+    }
+
+    // Hash of a section's blocks.
+    pub fn content_hash(section: &Section) -> u64 {
+        section.blocks().iter().fold(OFFSET, |h, &b| (h ^ b as u64).wrapping_mul(PRIME))
+    }
+
+    pub fn combine(own: u64, others: &[u64]) -> u64 {
+        others.iter().fold(own ^ OFFSET, |h, &o| (h ^ o).wrapping_mul(PRIME).rotate_left(27) ^ (h >> 31))
+    }
+
+    // Version derived from the data itself: blocks, light and the six neighbours' blocks.
+    pub fn auto_version(job: &MeshJob<'_>) -> u64 {
+        let mut parts = [0u64; 7];
+        parts[0] = job.light.map_or(0, hash_bytes);
+        for face in Face::ALL {
+            parts[1 + face as usize] = job.neighbors.get(face).map_or(0, content_hash);
+        }
+        combine(content_hash(job.section), &parts)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Engine facade: what the mesher and the camera code call
 // ---------------------------------------------------------------------------------------------
 pub mod engine {
     use super::config;
-    use super::face_cull::{self, FaceMask, SectionJob};
+    use super::face_cull::{self, Execution, FaceMask, SectionJob};
     use super::frustum::{self, CullParams, Frustum};
+    use super::greedy_mesh::{self, GreedyMesh, MeshJob};
+    use super::mesh_cache::{self, MeshCache};
     use super::section::BlockProps;
     use super::stats;
-    use std::sync::OnceLock;
+    use super::vertex_pack::{self, PackedMesh};
+    use rayon::prelude::*;
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+    // Sections kept in the mesh cache.
+    const CACHE_CAPACITY: usize = 16384;
 
     // A private rayon pool: the game's own threads are never starved or reconfigured.
     fn pool() -> Option<&'static rayon::ThreadPool> {
@@ -667,6 +1345,33 @@ pub mod engine {
         }
     }
 
+    fn lock_cache() -> MutexGuard<'static, MeshCache> {
+        static CACHE: OnceLock<Mutex<MeshCache>> = OnceLock::new();
+        CACHE
+            .get_or_init(|| Mutex::new(MeshCache::new(CACHE_CAPACITY)))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn cache_len() -> usize {
+        lock_cache().len()
+    }
+
+    // Forget every cached mesh (resource pack reload, block property changes ...).
+    pub fn clear_mesh_cache() {
+        lock_cache().clear();
+    }
+
+    // A section changed: rebuild it and its six neighbours. Returns how many meshes were dropped.
+    pub fn invalidate_section(pos: [i32; 3]) -> usize {
+        lock_cache().invalidate_around(pos)
+    }
+
+    // A block was broken or placed at these world coordinates.
+    pub fn on_block_changed(block: [i32; 3]) -> usize {
+        lock_cache().invalidate_block(block)
+    }
+
     // Hidden-face culling for a batch of sections; honours the options and feeds the HUD counters.
     pub fn cull_faces(jobs: &[SectionJob<'_>], props: &BlockProps) -> Vec<FaceMask> {
         let masks: Vec<FaceMask> = if !config::enabled(config::FACE_CULLING) {
@@ -675,7 +1380,7 @@ pub mod engine {
             run(|| face_cull::cull_sections(jobs, props))
         } else {
             jobs.iter()
-                .map(|job| face_cull::compute_mask(job.section, &job.neighbors, props, face_cull::Execution::Sequential))
+                .map(|job| face_cull::compute_mask(job.section, &job.neighbors, props, Execution::Sequential))
                 .collect()
         };
         let possible: u64 = masks.iter().map(|m| m.possible_faces() as u64).sum();
@@ -697,6 +1402,106 @@ pub mod engine {
         let culled = flags.iter().filter(|&&visible| !visible).count() as u64;
         stats::record_sections(positions.len() as u64, culled);
         flags
+    }
+
+    struct Built {
+        mesh: PackedMesh,
+        possible: u32,
+        visible: u32,
+        quads: u32,
+    }
+
+    fn mesh_one(job: &MeshJob<'_>, props: &BlockProps, greedy: bool, cull: bool, exec: Execution) -> Built {
+        let mask = if cull {
+            face_cull::compute_mask(job.section, &job.neighbors, props, exec)
+        } else {
+            FaceMask::all_visible(job.section)
+        };
+        let mesh = if greedy {
+            greedy_mesh::mesh_from_mask(job.section, &mask, job.light, exec)
+        } else {
+            GreedyMesh::from_faces(&mask, job.section, job.light)
+        };
+        Built {
+            mesh: vertex_pack::pack_mesh(&mesh),
+            possible: mask.possible_faces(),
+            visible: mask.visible_faces,
+            quads: mesh.quad_count(),
+        }
+    }
+
+    // The mesher entry point: one packed mesh per job, in order.
+    //   Greedy meshing ON : hidden faces culled (if enabled), then coplanar faces merged into quads.
+    //   Greedy meshing OFF: plain face culling (or vanilla when that is OFF too), one quad per face.
+    //   Mesh caching ON   : unchanged sections come straight from the cache.
+    pub fn build_meshes(jobs: &[MeshJob<'_>], props: &BlockProps) -> Vec<Arc<PackedMesh>> {
+        let greedy = config::enabled(config::GREEDY_MESHING);
+        let cull = config::enabled(config::FACE_CULLING);
+        let parallel = config::enabled(config::PARALLEL);
+        let caching = config::enabled(config::MESH_CACHING);
+        let mode = (greedy as u8) | ((cull as u8) << 1);
+
+        let mut out: Vec<Option<Arc<PackedMesh>>> = vec![None; jobs.len()];
+        let mut versions: Vec<u64> = Vec::new();
+        let mut missing: Vec<usize> = Vec::new();
+
+        if caching {
+            let version_of = |job: &MeshJob<'_>| job.version.unwrap_or_else(|| mesh_cache::auto_version(job));
+            versions = if parallel {
+                run(|| jobs.par_iter().map(version_of).collect())
+            } else {
+                jobs.iter().map(version_of).collect()
+            };
+            let mut cache = lock_cache();
+            for (i, job) in jobs.iter().enumerate() {
+                match cache.get(job.pos, versions[i], mode) {
+                    Some(mesh) => out[i] = Some(mesh),
+                    None => missing.push(i),
+                }
+            }
+        } else {
+            missing.extend(0..jobs.len());
+            let mut cache = lock_cache();
+            if !cache.is_empty() {
+                cache.clear();
+            }
+        }
+
+        let built: Vec<Built> = if parallel {
+            run(|| {
+                missing
+                    .par_iter()
+                    .map(|&i| mesh_one(&jobs[i], props, greedy, cull, Execution::Sequential))
+                    .collect()
+            })
+        } else {
+            missing
+                .iter()
+                .map(|&i| mesh_one(&jobs[i], props, greedy, cull, Execution::Sequential))
+                .collect()
+        };
+
+        let (mut possible, mut visible, mut quads) = (0u64, 0u64, 0u64);
+        {
+            let mut cache = if caching { Some(lock_cache()) } else { None };
+            for (&i, b) in missing.iter().zip(built) {
+                possible += b.possible as u64;
+                visible += b.visible as u64;
+                quads += b.quads as u64;
+                let mesh = Arc::new(b.mesh);
+                if let Some(cache) = cache.as_mut() {
+                    cache.insert(jobs[i].pos, versions[i], mode, Arc::clone(&mesh));
+                }
+                out[i] = Some(mesh);
+            }
+        }
+
+        stats::record_faces(possible, possible.saturating_sub(visible));
+        stats::record_quads(visible, quads);
+        if caching {
+            stats::record_cache((jobs.len() - missing.len()) as u64, missing.len() as u64);
+        }
+        out.into_iter().map(|m| m.unwrap_or_default()).collect()
     }
 }
 
@@ -723,6 +1528,17 @@ pub fn flip(button: usize) -> Option<(&'static str, bool)> {
     Some((key, on))
 }
 
+// The active meshing strategy: Greedy meshing > Face culling > Vanilla.
+pub fn mode_name() -> &'static str {
+    if config::enabled(config::GREEDY_MESHING) {
+        "Greedy meshing"
+    } else if config::enabled(config::FACE_CULLING) {
+        "Face culling"
+    } else {
+        "Vanilla"
+    }
+}
+
 pub fn hud_lines(fps: f32) -> Vec<String> {
     let s = stats::snapshot();
     vec![
@@ -739,6 +1555,20 @@ pub fn hud_lines(fps: f32) -> Vec<String> {
             s.faces_hidden,
             s.faces_possible,
             stats::percent(s.faces_hidden, s.faces_possible)
+        ),
+        format!("Mesher: {}", mode_name()),
+        format!(
+            "Quads merged: {} -> {} (-{:.0}%)",
+            s.quads_source,
+            s.quads_merged,
+            stats::percent(s.quads_source.saturating_sub(s.quads_merged), s.quads_source)
+        ),
+        format!(
+            "Mesh cache: {} hit / {} miss ({:.0}%), {} cached",
+            s.cache_hits,
+            s.cache_misses,
+            stats::percent(s.cache_hits, s.cache_hits + s.cache_misses),
+            engine::cache_len()
         ),
     ]
 }
@@ -969,6 +1799,151 @@ mod tests {
     }
 
     #[test]
+    fn greedy_merges_a_solid_cube_into_six_quads() {
+        let s = Section::filled(STONE);
+        let mesh = greedy_mesh::mesh_section(&s, &Neighbors::default(), &props(), None, true, Execution::Parallel);
+        assert_eq!(mesh.quad_count(), 6);
+        assert_eq!(mesh.source_faces, 6 * 256);
+        assert!(mesh.quads.iter().all(|q| q.w == 16 && q.h == 16));
+        assert_eq!(mesh.vertex_count(), 24);
+        assert_eq!(mesh.saved_vertices(), 6 * 256 * 4 - 24);
+    }
+
+    #[test]
+    fn greedy_keeps_different_blocks_apart_and_covers_every_face() {
+        let mut s = Section::empty();
+        for y in 0..SIZE {
+            for z in 0..SIZE {
+                for x in 0..SIZE {
+                    s.set(x, y, z, if x < 8 { STONE } else { 3 });
+                }
+            }
+        }
+        let seq = greedy_mesh::mesh_section(&s, &Neighbors::default(), &props(), None, true, Execution::Sequential);
+        let par = greedy_mesh::mesh_section(&s, &Neighbors::default(), &props(), None, true, Execution::Parallel);
+        assert_eq!(seq.quads, par.quads);
+        assert_eq!(seq.quad_count(), 11);
+        assert_eq!(seq.quads.iter().map(|q| q.area()).sum::<u32>(), seq.source_faces);
+    }
+
+    #[test]
+    fn greedy_splits_on_different_light() {
+        let s = Section::filled(STONE);
+        let mut light = vec![0u8; VOLUME];
+        for y in 0..SIZE {
+            for z in 0..SIZE {
+                for x in 0..SIZE {
+                    light[index(x, y, z)] = if x < 8 { 0x0F } else { 0xF0 };
+                }
+            }
+        }
+        let mesh = greedy_mesh::mesh_section(&s, &Neighbors::default(), &props(), Some(&light), true, Execution::Sequential);
+        // Top, bottom, front and back faces each split in two by the light boundary.
+        assert_eq!(mesh.quad_count(), 2 * 4 + 2);
+        assert_eq!(mesh.quads.iter().map(|q| q.area()).sum::<u32>(), 6 * 256);
+    }
+
+    #[test]
+    fn plain_faces_match_greedy_coverage() {
+        let mut s = Section::empty();
+        s.set(1, 1, 1, STONE);
+        s.set(2, 1, 1, STONE);
+        let mask = compute_mask(&s, &Neighbors::default(), &props(), Execution::Sequential);
+        let plain = greedy_mesh::GreedyMesh::from_faces(&mask, &s, None);
+        let greedy = greedy_mesh::mesh_from_mask(&s, &mask, None, Execution::Sequential);
+        assert_eq!(plain.quad_count(), 10);
+        assert_eq!(greedy.quad_count(), 6);
+        assert_eq!(plain.quads.iter().map(|q| q.area()).sum::<u32>(), greedy.quads.iter().map(|q| q.area()).sum::<u32>());
+    }
+
+    #[test]
+    fn quad_geometry_faces_outwards() {
+        let q = greedy_mesh::Quad { x: 3, y: 4, z: 5, face: Face::PosY, w: 2, h: 3, block: 1, light: 0 };
+        let c = q.corners();
+        // The +Y face lies on the block's top line, spans 2 along Z (u) and 3 along X (v).
+        assert!(c.iter().all(|p| p[1] == 5));
+        assert_eq!(c[0], [3, 5, 5]);
+        assert_eq!(c[2], [6, 5, 7]);
+        assert_eq!(q.uvs()[2], [2, 3]);
+        let neg = greedy_mesh::quad_indices(Face::NegY, 8);
+        assert_eq!(neg, [8, 10, 9, 8, 11, 10]);
+    }
+
+    #[test]
+    fn vertex_pack_round_trips() {
+        let v = vertex_pack::Vertex { pos: [16, 0, 7], face: 5, corner: 3, uv: [16, 9], light: 0xAB, block: 0xBEEF };
+        assert_eq!(vertex_pack::unpack(vertex_pack::pack(v)), v);
+        let packed = vertex_pack::pack_compact([16, 2, 9], 4, 1, 0xC3);
+        assert_eq!(vertex_pack::unpack_compact(packed), ([16, 2, 9], 4, 1, 0xC3));
+        assert_eq!(vertex_pack::section_offset([100, 4, -3], [1600.5, 64.0, -48.0]), [-0.5, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn packed_mesh_is_small() {
+        let s = Section::filled(STONE);
+        let mesh = greedy_mesh::mesh_section(&s, &Neighbors::default(), &props(), None, true, Execution::Sequential);
+        let packed = vertex_pack::pack_mesh(&mesh);
+        assert_eq!(packed.vertex_count(), 24);
+        assert_eq!(packed.index_count(), 36);
+        assert!(packed.indices.is_u16());
+        assert_eq!(packed.vram_bytes(), 24 * 8 + 36 * 2);
+        assert!(packed.vram_bytes() * 4 < packed.legacy_bytes());
+        assert_eq!(packed.vertex_bytes().len(), 24 * 8);
+        assert_eq!(packed.index_bytes().len(), 36 * 2);
+        let first = vertex_pack::unpack(packed.vertices[0]);
+        assert_eq!(first.block, STONE as u16);
+    }
+
+    #[test]
+    fn mesh_cache_hits_misses_and_invalidation() {
+        use mesh_cache::MeshCache;
+        use vertex_pack::PackedMesh;
+        let mesh = std::sync::Arc::new(PackedMesh::default());
+        let mut c = MeshCache::new(8);
+        c.insert([0, 0, 0], 1, 0, mesh.clone());
+        assert!(c.get([0, 0, 0], 1, 0).is_some());
+        assert!(c.get([0, 0, 0], 1, 1).is_none());
+        assert!(c.is_empty(), "a stale entry is dropped");
+        assert_eq!((c.hits, c.misses), (1, 1));
+
+        c.insert([0, 0, 0], 1, 0, mesh.clone());
+        c.insert([-1, 0, 0], 1, 0, mesh.clone());
+        c.insert([5, 5, 5], 1, 0, mesh.clone());
+        // Block at x = 0 (a border): its section and the -X neighbour are dropped.
+        assert_eq!(c.invalidate_block([0, 5, 5]), 2);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c.invalidate_block([-1, 0, 0]), 0);
+        assert_eq!(c.invalidate_around([5, 5, 5]), 1);
+        assert!(c.is_empty());
+
+        // Least recently used entries go first once the capacity is exceeded.
+        for i in 0..9 {
+            c.insert([i, 0, 0], 1, 0, mesh.clone());
+        }
+        assert!(c.len() <= 8);
+        assert!(c.get([8, 0, 0], 1, 0).is_some());
+    }
+
+    #[test]
+    fn content_versions_follow_the_blocks() {
+        let a = Section::filled(STONE);
+        let mut b = a.clone();
+        assert_eq!(mesh_cache::content_hash(&a), mesh_cache::content_hash(&b));
+        b.set(3, 3, 3, GLASS);
+        assert_ne!(mesh_cache::content_hash(&a), mesh_cache::content_hash(&b));
+        assert_ne!(mesh_cache::combine(1, &[2, 3]), mesh_cache::combine(1, &[3, 2]));
+    }
+
+    #[test]
+    fn reversed_z_frustum_matches_standard() {
+        let view = Mat4::look_to_rh(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
+        let proj = Mat4::perspective_infinite_reverse_rh(70f32.to_radians(), 16.0 / 9.0, 0.05);
+        let f = Frustum::from_view_proj(proj * view, DepthRange::ReversedZ);
+        let params = CullParams::new(Vec3::ZERO);
+        assert_eq!(visible_sections(&f, &[[0, 0, -4], [0, 0, 4], [100, 0, -4]], &params, false), vec![true, false, false]);
+    }
+
+    #[test]
     fn engine_facade_options_and_hud() {
         // The only test touching the global options/counters.
         let s = Section::filled(STONE);
@@ -996,6 +1971,31 @@ mod tests {
         let lines = hud_lines(120.0);
         assert!(lines[2].starts_with("Sections culled: 1/1"), "{lines:?}");
         assert!(lines[3].starts_with("Faces hidden:"), "{lines:?}");
+
+
+        // Mesher: greedy + cache (same global options, so it lives in this test).
+        let jobs = [greedy_mesh::MeshJob { pos: [0, 0, 0], section: &s, neighbors: Neighbors::default(), light: None, version: Some(1) }];
+        config::set(config::GREEDY_MESHING, true);
+        config::set(config::MESH_CACHING, true);
+        let first = engine::build_meshes(&jobs, &p);
+        assert_eq!(first[0].vertex_count(), 24);
+        assert!(engine::cache_len() >= 1);
+        let again = engine::build_meshes(&jobs, &p);
+        assert!(std::sync::Arc::ptr_eq(&first[0], &again[0]), "static chunk comes from the cache");
+        let bumped = [greedy_mesh::MeshJob { pos: [0, 0, 0], section: &s, neighbors: Neighbors::default(), light: None, version: Some(2) }];
+        assert!(!std::sync::Arc::ptr_eq(&first[0], &engine::build_meshes(&bumped, &p)[0]));
+        assert_eq!(engine::on_block_changed([3, 3, 3]), 1);
+        config::set(config::GREEDY_MESHING, false);
+        let plain = engine::build_meshes(&jobs, &p);
+        assert_eq!(plain[0].vertex_count(), 6 * 256 * 4);
+        assert_eq!(mode_name(), "Face culling");
+        config::set(config::MESH_CACHING, false);
+        let uncached = engine::build_meshes(&jobs, &p);
+        assert_eq!(uncached[0], plain[0]);
+        assert_eq!(engine::cache_len(), 0);
+        config::set(config::GREEDY_MESHING, true);
+        config::set(config::MESH_CACHING, true);
+        assert_eq!(mode_name(), "Greedy meshing");
 
         // Settings buttons flip and report what to store.
         assert_eq!(flip(config::HUD), Some(("hud", false)));
