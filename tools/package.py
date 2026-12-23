@@ -4,7 +4,7 @@
 The archive holds `horizon-native.json` and `mixins/<id>/` (only `.rs` and `.toml`), with fixed dates and
 modes, so the same sources always give the same bytes and the same SHA-256. Horizon's
 `horizon_mods::index::native` reads it without running anything; the launcher compiles it on the pinned
-Horizon revision. Output: target/horizon_rust_optimizer-4.0.0.hnmod. Based on levzzz5154's packager for Veinminer.
+Horizon revision. Output: target/horizon_rust_optimizer-5.0.0.hnmod. Based on levzzz5154's packager for Veinminer.
 """
 import hashlib
 import json
@@ -14,8 +14,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 GAME = '26.3'
-# The release this tree packages: the bundle must come out as horizon_rust_optimizer-4.0.0.hnmod.
-VERSION = '4.0.0'
+# The release this tree packages: the bundle must come out as horizon_rust_optimizer-5.0.0.hnmod.
+VERSION = '5.0.0'
 BUNDLE_ID = 'horizon_rust_optimizer'
 
 
@@ -33,6 +33,12 @@ def package():
         raise SystemExit('the registry takes ids of lowercase letters, digits and _ only')
     if mixin.get('compatibility', {}).get('horizon_revision') != compat['horizon_revision']:
         raise SystemExit('horizon-mixin.toml and compatibility.json pin different Horizon revisions')
+    cargo_version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['package']['version']
+    if cargo_version != mod['version']:
+        raise SystemExit(f"Cargo.toml has {cargo_version}, horizon-mixin.toml has {mod['version']}: keep them equal")
+    runtime = (bundle / 'runtime.rs').read_text()
+    if f'pub const VERSION: &str = "{mod["version"]}";' not in runtime:
+        raise SystemExit('runtime.rs VERSION differs from horizon-mixin.toml')
     if mod['id'] != BUNDLE_ID or mod['version'] != VERSION:
         raise SystemExit(f"expected {BUNDLE_ID} {VERSION}, horizon-mixin.toml has {mod['id']} {mod['version']}")
     manifest = dict(schema=1, id=mod['id'], version=mod['version'], game=GAME,

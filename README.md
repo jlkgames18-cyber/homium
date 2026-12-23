@@ -25,10 +25,10 @@ A Sodium-style rendering helper written as a **native Horizon mod** (horizon-mix
 | Mixin manifest (what Horizon reads) | `mixins/horizon_rust_optimizer/horizon-mixin.toml` |
 | Pinned Horizon / horizon-mixins revisions | `compatibility.json` |
 
-Options (Options > Mods > Horizon Rust Optimizer): Hidden face culling, Frustum culling,
+Options (Options > Mods > Horizon Rust Optimizer): **Adaptive LOD** (v5), **Target FPS** (v5), **Preset** (v5), Hidden face culling, Frustum culling,
 Parallel processing, Statistics HUD, Greedy meshing, Mesh caching, **Smooth lighting**,
 **Distance LOD**, **Draw batching**, **Special block optimization** (v4), and the **LOD distance** button (4 / 6 / 8 / 12 / 16 / 24 / 32 chunks, default 12).
-Mesher mode = Greedy meshing (if ON) > Face culling (if ON) > Vanilla. The HUD key defaults to F8.
+Mesher mode = Greedy meshing (if ON) > Face culling (if ON) > Vanilla. The HUD key defaults to F8, the preset key (v5) to F9.
 
 ### What's new in v3
 
@@ -81,7 +81,34 @@ Mesher mode = Greedy meshing (if ON) > Face culling (if ON) > Vanilla. The HUD k
   buffer creation / destruction, so no allocation hitches when flying across chunks.
 * **F8 / options** - new option *Special block optimization* (OFF = special blocks are meshed like plain blocks), a
   `Special blocks: ON | quads: N` line and a `GPU arena: used/reserved MiB (%)` gauge (green, yellow > 75 %, red > 90 %).
-* Package: `python3 tools/package.py` -> `target/horizon_rust_optimizer-4.0.0.hnmod`.
+* Package: `python3 tools/package.py` -> `target/horizon_rust_optimizer-5.0.0.hnmod`.
+
+### What's new in v5
+
+* **Presets** - one button (Options > Mods > *Preset*) or the **F9** key cycles `Quality -> Balanced -> Performance -> Vanilla`
+  (`presets::PRESETS`). A preset sets every option (never the HUD) and the LOD distance in one go; the button shows
+  `Custom` once you change anything by hand. *Vanilla* switches every optimization off so you can compare with the game
+  without the mod.
+* **Adaptive LOD** (OFF by default, ON in *Performance*) - `adaptive::Controller` looks at the smoothed frame time every
+  90 frames; slower than the *Target FPS* by 10 % lowers the LOD distance one step (4 / 6 / 8 / 12 / 16 / 24 / 32), faster
+  by 30 % raises it again, with a cool-down so the meshes are not rebuilt all the time. It never goes above the distance
+  you chose. The pure rule is `adaptive::decide`.
+* **The LOD really is wired in now** - v4's automatic mesher hook always meshed at level 0. The render hook publishes the
+  camera section (`pipeline::set_camera`), the mesher hook asks `pipeline::lod_for(pos)`.
+* **Frame time statistics** - `frame_log` keeps the last 240 frames: the F8 HUD shows average FPS, the **1 % low** and the worst
+  frame, plus an *Adaptive LOD* line and the active preset in the title.
+* **Settings are parsed forgivingly** - `True`, `1`, `on`, `yes` / `False`, `0`, `off`, `no` in any case (v4 only knew
+  the exact text `false`, so `False` or `0` silently meant ON). Options that are OFF by default (Adaptive LOD) are
+  honoured when the settings file has no entry.
+* **Fixes** - the wrong expectation of `greedy_keeps_different_blocks_apart_and_covers_every_face` (the second block was
+  not opaque in the test, so 85 quads were correct), the never used `TERRAIN_OPAQUE` constant, clippy findings
+  (`-D warnings` is clean), `package.py` now refuses a bundle whose `Cargo.toml`, `horizon-mixin.toml` and `runtime.rs`
+  versions differ.
+* **Tests** - 49 tests (v4: 38). New randomised tests compare the culler and the greedy mesher with a naive reference on
+  hundreds of random sections (exact coverage, no overlap, no mixed blocks, sequential == parallel), check LOD meshes
+  stay inside the section, packed meshes have valid indices, and fuzz the GPU arena (no overlapping ranges ever). A test
+  also checks that every version string agrees and that the mixin hook files call functions that exist.
+* **CI** - `.github/workflows/ci.yml` runs the tests (release and debug), `clippy -D warnings` and builds the `.hnmod`.
 
 ## Use it from the mesher / camera code
 
@@ -113,8 +140,9 @@ ones hide the face between two of themselves (`set_cull_same`).
 ## Build and test
 
 ```bash
-cargo test --release        # unit tests, no game needed
-python3 tools/package.py    # target/horizon_rust_optimizer-4.0.0.hnmod (source-only bundle)
+cargo test --release        # 49 unit + randomised tests, no game needed
+cargo clippy --release --all-targets -- -D warnings
+python3 tools/package.py    # target/horizon_rust_optimizer-5.0.0.hnmod (source-only bundle)
 ```
 
 To build it into a custom Horizon executable follow the official native-mod flow:
@@ -128,8 +156,8 @@ Rust 1.95.0, and clones of `horizon` and `horizon-mixins` at the revisions in `c
   staging step tells you which.
 * The `horizon-mod-api` crate is for data `.hmod` mods; native mixin mods do not use it.
 * The v4 hooks target functions of the pinned Horizon revision (`compatibility.json`); on another revision the
-  planner refuses the bundle instead of guessing. v4 was written without compiling (no `cargo` on the authoring
-  machine): run `cargo test --release` and `python3 tools/horizon.py check` first.
+  planner refuses the bundle instead of guessing. The standalone crate is compiled and tested (v5: 49 tests, debug + release, clippy clean). The hook files can only be
+  compiled together with Horizon: run `python3 tools/horizon.py check` first (needs the pinned Horizon / horizon-mixins checkouts).
 * Only fluid blocks are registered automatically (from the mesher's block facts); stairs, slabs, fences and plants
   are registered with `pipeline::register_shape(id, special_blocks::classify(name, props)?)`.
 * The mesher hook shadows Horizon's own mesh and publishes the arena draw plan; replacing Horizon's terrain draw pass with

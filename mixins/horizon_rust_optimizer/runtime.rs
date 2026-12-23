@@ -15,6 +15,9 @@
 //   lod_mesher   v3: far sections meshed on a coarser grid (2x2x2 / 4x4x4 / 8x8x8 blocks per cell)
 //   draw_batcher v3: Opaque / Translucent split + one multi-draw indirect batch per material
 //   config    the ON/OFF options shown in Options > Mods
+//   presets   v5: Quality / Balanced / Performance / Vanilla in one click or key
+//   adaptive  v5: moves the LOD distance to keep the target frame rate
+//   frame_log v5: average / 1 % low / worst frame time of the last 240 frames
 //   stats     per-frame counters shown on the HUD
 //   special_blocks v4: fluids (levels, smooth corners), cross plants, slabs, stairs, fences: own mesh, never greedy-merged,
 //                never hide the faces of solid blocks, same smooth light
@@ -29,13 +32,16 @@ use std::time::Duration;
 
 pub const ID: &str = "horizon_rust_optimizer";
 pub const NAME: &str = "Horizon Rust Optimizer";
-pub const VERSION: &str = "4.0.0";
+pub const VERSION: &str = "5.0.0";
 pub const DESCRIPTION: &str =
-    "Parallel face culling, greedy meshing, smooth lighting + AO, distance LOD, draw batching, mesh caching, packed vertices, frustum culling, fluid / non-cubic block meshes and a GPU arena allocator.";
+    "Parallel face culling, greedy meshing, smooth lighting + AO, distance LOD (automatic, adaptive to your FPS target), draw batching, mesh caching, packed vertices, frustum culling, fluid / non-cubic block meshes, a GPU arena allocator, quality presets and frame time statistics.";
 pub const AUTHOR: &str = "Horizon Rust Optimizer contributors";
 
 // The mod's keys, as Options > Mods lists them: name, label, default key.
-pub const KEYS: &[[&str; 3]] = &[["toggle_hud", "Toggle optimizer HUD", "key.keyboard.f8"]];
+pub const KEYS: &[[&str; 3]] = &[
+    ["toggle_hud", "Toggle optimizer HUD", "key.keyboard.f8"],
+    ["cycle_preset", "Next optimizer preset", "key.keyboard.f9"],
+];
 
 // ---------------------------------------------------------------------------------------------
 // Chunk sections
@@ -537,6 +543,8 @@ pub mod config {
     pub const DISTANCE_LOD: usize = 7;
     pub const DRAW_BATCHING: usize = 8;
     pub const SPECIAL_BLOCKS: usize = 9;
+    // v5: lowers the LOD distance by itself when the frame rate drops below the target.
+    pub const ADAPTIVE_LOD: usize = 10;
 
     // (key kept in the settings file, label on the button). The index is the option's number.
     pub const TOGGLES: &[(&str, &str)] = &[
@@ -550,7 +558,11 @@ pub mod config {
         ("distance_lod", "Distance LOD"),
         ("draw_batching", "Draw batching"),
         ("special_blocks", "Special block optimization"),
+        ("adaptive_lod", "Adaptive LOD"),
     ];
+
+    // Every option is ON until the settings files say otherwise, except these (they change behaviour by themselves).
+    const DEFAULT_OFF: u16 = 1 << ADAPTIVE_LOD;
 
     // The LOD distance is a number, not an ON/OFF option: the button after the toggles cycles through
     // these (in sections / chunks). Sections closer than this are drawn at full detail.
@@ -559,37 +571,100 @@ pub mod config {
         [(4, "4"), (6, "6"), (8, "8"), (12, "12"), (16, "16"), (24, "24"), (32, "32")];
     static LOD_DISTANCE: AtomicU8 = AtomicU8::new(12);
     static LOD_LOADED: AtomicU8 = AtomicU8::new(0);
+    // v5: the distance the adaptive controller settled on (0 = not used yet). Never above the player's distance.
+    static LOD_ADAPTIVE: AtomicU8 = AtomicU8::new(0);
 
-    pub fn lod_distance() -> u8 {
+    // v5: the frame rate the adaptive LOD tries to keep (the button after the LOD distance cycles through these).
+    pub const FPS_KEY: &str = "target_fps";
+    pub const FPS_CHOICES: [(u16, &str); 7] =
+        [(30, "30"), (45, "45"), (60, "60"), (75, "75"), (90, "90"), (120, "120"), (144, "144")];
+    static TARGET_FPS: AtomicU16 = AtomicU16::new(60);
+    static FPS_LOADED: AtomicU8 = AtomicU8::new(0);
+
+    // The distance the player chose (what the settings file keeps).
+    pub fn base_lod_distance() -> u8 {
         LOD_DISTANCE.load(Ordering::Relaxed)
+    }
+
+    // The distance in use: the player's, or the adaptive one (never larger) while Adaptive LOD is ON.
+    pub fn lod_distance() -> u8 {
+        let base = base_lod_distance();
+        if enabled(ADAPTIVE_LOD) {
+            let adaptive = LOD_ADAPTIVE.load(Ordering::Relaxed);
+            if adaptive != 0 {
+                return adaptive.min(base);
+            }
+        }
+        base
     }
 
     pub fn set_lod_distance(value: u8) {
         LOD_DISTANCE.store(value.clamp(2, 64), Ordering::Relaxed);
+        LOD_ADAPTIVE.store(0, Ordering::Relaxed);
         LOD_LOADED.store(1, Ordering::Relaxed);
+    }
+
+    // Used by the adaptive controller only.
+    pub fn set_adaptive_lod_distance(value: u8) {
+        LOD_ADAPTIVE.store(value.clamp(2, base_lod_distance().max(2)), Ordering::Relaxed);
+    }
+
+    pub fn reset_adaptive_lod() {
+        LOD_ADAPTIVE.store(0, Ordering::Relaxed);
     }
 
     // Next choice above the current one (wraps around); returns the text to keep in the settings file.
     pub fn cycle_lod_distance() -> &'static str {
-        let current = lod_distance();
+        let current = base_lod_distance();
         let (next, text) = LOD_CHOICES.iter().copied().find(|&(v, _)| v > current).unwrap_or(LOD_CHOICES[0]);
         set_lod_distance(next);
         text
     }
 
     pub fn lod_label() -> String {
-        format!("LOD distance: {} chunks", lod_distance())
+        let (base, now) = (base_lod_distance(), lod_distance());
+        if now != base {
+            format!("LOD distance: {base} chunks (now {now})")
+        } else {
+            format!("LOD distance: {base} chunks")
+        }
+    }
+
+    pub fn target_fps() -> u16 {
+        TARGET_FPS.load(Ordering::Relaxed)
+    }
+
+    pub fn set_target_fps(value: u16) {
+        TARGET_FPS.store(value.clamp(10, 1000), Ordering::Relaxed);
+        FPS_LOADED.store(1, Ordering::Relaxed);
+    }
+
+    pub fn cycle_target_fps() -> &'static str {
+        let current = target_fps();
+        let (next, text) = FPS_CHOICES.iter().copied().find(|&(v, _)| v > current).unwrap_or(FPS_CHOICES[0]);
+        set_target_fps(next);
+        text
+    }
+
+    pub fn fps_label() -> String {
+        format!("Target FPS (Adaptive LOD): {}", target_fps())
     }
 
     const ALL: u16 = (1u16 << TOGGLES.len()) - 1;
+    const _: () = assert!(TOGGLES.len() <= 16, "the options are kept in one u16");
 
-    // Everything is ON until the settings files say otherwise.
-    static FLAGS: AtomicU16 = AtomicU16::new(ALL);
+    // Every option is ON (except DEFAULT_OFF) until the settings files say otherwise.
+    static FLAGS: AtomicU16 = AtomicU16::new(ALL & !DEFAULT_OFF);
     static LOADED: AtomicU16 = AtomicU16::new(0);
 
     #[inline]
     pub fn enabled(option: usize) -> bool {
         FLAGS.load(Ordering::Relaxed) & (1 << option) != 0
+    }
+
+    // The ON/OFF bits of all options (bit n = option n).
+    pub fn flags() -> u16 {
+        FLAGS.load(Ordering::Relaxed)
     }
 
     pub fn set(option: usize, on: bool) {
@@ -599,7 +674,19 @@ pub mod config {
         } else {
             FLAGS.fetch_and(!bit, Ordering::Relaxed);
         }
+        if option == ADAPTIVE_LOD {
+            reset_adaptive_lod();
+        }
         LOADED.fetch_or(bit, Ordering::Relaxed);
+    }
+
+    // "true" / "1" / "on" / "yes" and "false" / "0" / "off" / "no" in any case; anything else is not a value.
+    pub fn parse_bool(text: &str) -> Option<bool> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "on" | "yes" => Some(true),
+            "false" | "0" | "off" | "no" => Some(false),
+            _ => None,
+        }
     }
 
     // Reads every option once from the game's settings (`native_setting`); later calls are free.
@@ -610,13 +697,20 @@ pub mod config {
             }
             LOD_LOADED.store(1, Ordering::Relaxed);
         }
+        if FPS_LOADED.load(Ordering::Relaxed) == 0 {
+            if let Some(v) = read(FPS_KEY).and_then(|v| v.trim().parse::<u16>().ok()) {
+                set_target_fps(v);
+            }
+            FPS_LOADED.store(1, Ordering::Relaxed);
+        }
         let loaded = LOADED.load(Ordering::Relaxed);
         if loaded == ALL {
             return;
         }
         for (i, (key, _)) in TOGGLES.iter().enumerate() {
             if loaded & (1 << i) == 0 {
-                set(i, read(key).is_none_or(|v| v.trim() != "false"));
+                let default = DEFAULT_OFF & (1 << i) == 0;
+                set(i, read(key).and_then(|v| parse_bool(&v)).unwrap_or(default));
             }
         }
     }
@@ -631,6 +725,268 @@ pub mod config {
 }
 
 // ---------------------------------------------------------------------------------------------
+// v5: presets (one button / key sets every option and the LOD distance at once)
+// ---------------------------------------------------------------------------------------------
+pub mod presets {
+    use super::config;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Preset {
+        pub name: &'static str,
+        // Bit n set = option n is OFF in this preset (the HUD option is never touched by a preset).
+        pub off: u16,
+        pub lod: u8,
+        // Some: also sets the Adaptive LOD target.
+        pub target_fps: Option<u16>,
+    }
+
+    const fn bit(option: usize) -> u16 {
+        1 << option
+    }
+
+    // Everything but the HUD toggle.
+    pub const MASK: u16 = ((1u16 << config::TOGGLES.len()) - 1) & !bit(config::HUD);
+
+    pub const PRESETS: [Preset; 4] = [
+        // Far sight lines, full detail, nothing automatic.
+        Preset { name: "Quality", off: bit(config::ADAPTIVE_LOD), lod: 24, target_fps: None },
+        // The defaults.
+        Preset { name: "Balanced", off: bit(config::ADAPTIVE_LOD), lod: 12, target_fps: None },
+        // Cheaper light, close LOD, and the controller keeps 60 FPS.
+        Preset { name: "Performance", off: bit(config::SMOOTH_LIGHTING), lod: 6, target_fps: Some(60) },
+        // Every optimization OFF: to compare with the game without the mod.
+        Preset { name: "Vanilla", off: MASK, lod: 12, target_fps: None },
+    ];
+
+    // The preset the current options match, if any.
+    pub fn current() -> Option<usize> {
+        let on = config::flags() & MASK;
+        PRESETS.iter().position(|p| on == MASK & !p.off && config::base_lod_distance() == p.lod)
+    }
+
+    pub fn current_name() -> &'static str {
+        current().map_or("Custom", |i| PRESETS[i].name)
+    }
+
+    pub fn label() -> String {
+        format!("Preset: {}", current_name())
+    }
+
+    // Applies preset `index`; returns every (key, value) the game must keep in its settings.
+    pub fn apply(index: usize) -> Vec<(&'static str, &'static str)> {
+        let Some(preset) = PRESETS.get(index) else {
+            return Vec::new();
+        };
+        let mut changes = Vec::new();
+        for (option, (key, _)) in config::TOGGLES.iter().enumerate() {
+            if MASK & bit(option) == 0 {
+                continue;
+            }
+            let on = preset.off & bit(option) == 0;
+            config::set(option, on);
+            changes.push((*key, config::stored(on)));
+        }
+        config::set_lod_distance(preset.lod);
+        if let Some((_, text)) = config::LOD_CHOICES.iter().find(|(v, _)| *v == preset.lod) {
+            changes.push((config::LOD_KEY, *text));
+        }
+        if let Some(fps) = preset.target_fps {
+            config::set_target_fps(fps);
+            if let Some((_, text)) = config::FPS_CHOICES.iter().find(|(v, _)| *v == fps) {
+                changes.push((config::FPS_KEY, *text));
+            }
+        }
+        changes
+    }
+
+    // Next preset after the current one (Custom -> the first).
+    pub fn cycle() -> Vec<(&'static str, &'static str)> {
+        apply(current().map_or(0, |i| (i + 1) % PRESETS.len()))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// v5: adaptive LOD (keeps the frame rate near the target by moving the LOD distance)
+// ---------------------------------------------------------------------------------------------
+pub mod adaptive {
+    use super::config;
+    use std::sync::Mutex;
+
+    // Frames between two looks at the frame time.
+    pub const INTERVAL: u32 = 90;
+    // Looks to skip after a change (the new distance needs time to show in the frame time).
+    pub const COOLDOWN: u32 = 3;
+    // Lower the distance when frames take 10 % more than the target, raise it when they take 30 % less.
+    const SLOW: f32 = 1.10;
+    const FAST: f32 = 0.70;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Decision {
+        Keep,
+        Lower(u8),
+        Raise(u8),
+    }
+
+    // The pure rule. `current` is the distance in use, `cap` the player's own distance (never exceeded).
+    pub fn decide(frame_ms: f32, target_fps: u16, current: u8, cap: u8) -> Decision {
+        if !frame_ms.is_finite() || frame_ms <= 0.0 || target_fps == 0 {
+            return Decision::Keep;
+        }
+        let target_ms = 1000.0 / target_fps as f32;
+        if frame_ms > target_ms * SLOW {
+            let lower = config::LOD_CHOICES.iter().rev().map(|&(v, _)| v).find(|&v| v < current);
+            return lower.map_or(Decision::Keep, Decision::Lower);
+        }
+        if frame_ms < target_ms * FAST && current < cap {
+            let raise = config::LOD_CHOICES.iter().map(|&(v, _)| v).find(|&v| v > current).map(|v| v.min(cap));
+            return raise.filter(|&v| v > current).map_or(Decision::Keep, Decision::Raise);
+        }
+        Decision::Keep
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Controller {
+        frames: u32,
+        cooldown: u32,
+    }
+
+    impl Controller {
+        pub const fn new() -> Self {
+            Self { frames: 0, cooldown: 0 }
+        }
+
+        // One call per frame; decides once every INTERVAL frames.
+        pub fn tick(&mut self, frame_ms: f32, target_fps: u16, current: u8, cap: u8) -> Decision {
+            self.frames += 1;
+            if self.frames < INTERVAL {
+                return Decision::Keep;
+            }
+            self.frames = 0;
+            if self.cooldown > 0 {
+                self.cooldown -= 1;
+                return Decision::Keep;
+            }
+            let decision = decide(frame_ms, target_fps, current, cap);
+            if decision != Decision::Keep {
+                self.cooldown = COOLDOWN;
+            }
+            decision
+        }
+
+        pub fn reset(&mut self) {
+            *self = Self::new();
+        }
+    }
+
+    static CONTROLLER: Mutex<Controller> = Mutex::new(Controller::new());
+
+    // Called once per frame with the smoothed frame time; moves the distance while the option is ON.
+    pub fn on_frame(frame_ms: f32) -> Decision {
+        let mut controller = CONTROLLER.lock().unwrap_or_else(|p| p.into_inner());
+        if !config::enabled(config::ADAPTIVE_LOD) {
+            controller.reset();
+            return Decision::Keep;
+        }
+        let decision = controller.tick(frame_ms, config::target_fps(), config::lod_distance(), config::base_lod_distance());
+        match decision {
+            Decision::Lower(v) | Decision::Raise(v) => config::set_adaptive_lod_distance(v),
+            Decision::Keep => {}
+        }
+        decision
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// v5: frame time history (average, 1 % low, worst frame of the last 240 frames)
+// ---------------------------------------------------------------------------------------------
+pub mod frame_log {
+    use std::sync::Mutex;
+
+    pub const CAPACITY: usize = 240;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct Summary {
+        pub samples: usize,
+        pub avg_ms: f32,
+        // 99th percentile frame time: the "1 % low" frame rate is 1000 / p99_ms.
+        pub p99_ms: f32,
+        pub max_ms: f32,
+    }
+
+    impl Summary {
+        pub fn avg_fps(&self) -> f32 {
+            if self.avg_ms > 0.0 { 1000.0 / self.avg_ms } else { 0.0 }
+        }
+
+        pub fn low_fps(&self) -> f32 {
+            if self.p99_ms > 0.0 { 1000.0 / self.p99_ms } else { 0.0 }
+        }
+    }
+
+    pub struct FrameLog {
+        buf: [f32; CAPACITY],
+        len: usize,
+        head: usize,
+    }
+
+    impl FrameLog {
+        pub const fn new() -> Self {
+            Self { buf: [0.0; CAPACITY], len: 0, head: 0 }
+        }
+
+        // Ignores NaN / zero / negative times; one hitch (a loading screen) counts at most 5 s.
+        pub fn push(&mut self, ms: f32) {
+            if !ms.is_finite() || ms <= 0.0 {
+                return;
+            }
+            self.buf[self.head] = ms.min(5000.0);
+            self.head = (self.head + 1) % CAPACITY;
+            self.len = (self.len + 1).min(CAPACITY);
+        }
+
+        pub fn clear(&mut self) {
+            *self = Self::new();
+        }
+
+        pub fn summary(&self) -> Summary {
+            if self.len == 0 {
+                return Summary::default();
+            }
+            let mut sorted = self.buf[..self.len].to_vec();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let n = sorted.len();
+            let rank = ((n as f32 * 0.99).ceil() as usize).clamp(1, n);
+            Summary {
+                samples: n,
+                avg_ms: sorted.iter().sum::<f32>() / n as f32,
+                p99_ms: sorted[rank - 1],
+                max_ms: sorted[n - 1],
+            }
+        }
+    }
+
+    impl Default for FrameLog {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    static LOG: Mutex<FrameLog> = Mutex::new(FrameLog::new());
+
+    pub fn record(ms: f32) {
+        LOG.lock().unwrap_or_else(|p| p.into_inner()).push(ms);
+    }
+
+    pub fn summary() -> Summary {
+        LOG.lock().unwrap_or_else(|p| p.into_inner()).summary()
+    }
+
+    pub fn clear() {
+        LOG.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Counters for the HUD
 // ---------------------------------------------------------------------------------------------
 pub mod stats {
@@ -640,6 +996,7 @@ pub mod stats {
     // 0 sections tested, 1 culled, 2 faces possible, 3 hidden, 4 faces before merging, 5 quads after, 6 cache hits, 7 misses,
     // 8 triangles vanilla would draw, 9 triangles drawn, 10 LOD sections, 11 draw calls unbatched, 12 draw calls issued,
     // 13 special-block quads (fluids, plants, stairs ...).
+    #[allow(clippy::declare_interior_mutable_const)]
     const ZERO: AtomicU64 = AtomicU64::new(0);
     static ACC: [AtomicU64; 14] = [ZERO; 14];
     static LAST: [AtomicU64; 14] = [ZERO; 14];
@@ -720,6 +1077,7 @@ pub mod stats {
         let old = FRAME_EMA_US.load(Ordering::Relaxed);
         let new = if old == 0 { us } else { (old * 15 + us) / 16 };
         FRAME_EMA_US.store(new, Ordering::Relaxed);
+        super::frame_log::record(us as f32 / 1000.0);
     }
 
     // Ends the frame: what was counted becomes the visible numbers.
@@ -1071,8 +1429,8 @@ pub mod greedy_mesh {
                     blk += (v & 15) as u32;
                     cnt += 1;
                 }
-                if cnt > 0 {
-                    shade.light[i] = ((((sky + cnt / 2) / cnt) as u8) << 4) | (((blk + cnt / 2) / cnt) as u8);
+                if let Some(light) = super::average_light(sky, blk, cnt) {
+                    shade.light[i] = light;
                 }
             }
         }
@@ -2244,7 +2602,7 @@ pub mod engine {
             coarse.source_faces = mask.visible_faces;
             coarse
         } else {
-            let ao = smooth.then(|| greedy_mesh::AoContext { nb: job.neighbors, props });
+            let ao = smooth.then_some(greedy_mesh::AoContext { nb: job.neighbors, props });
             if greedy {
                 greedy_mesh::mesh_from_mask_ao(section, &mask, job.light, exec, ao)
             } else {
@@ -2858,11 +3216,7 @@ fn unpack_special(lo: u32, hi: u32) -> SpecialVertex {\n\
                     }
                 }
             }
-            if n == 0 {
-                own
-            } else {
-                ((((sky + n / 2) / n) as u8) << 4) | (((blk + n / 2) / n) as u8)
-            }
+            super::average_light(sky, blk, n).unwrap_or(own)
         }
 
         fn vertex(&self, cell: [i32; 3], pos: [i32; 3], face: u8, uv: [i32; 2], block: BlockId) -> Vertex {
@@ -3125,7 +3479,7 @@ pub mod gpu_arena {
     }
 
     const fn align_up(value: u64) -> u64 {
-        (value + ALIGN - 1) / ALIGN * ALIGN
+        value.div_ceil(ALIGN) * ALIGN
     }
 
     struct Page {
@@ -3440,7 +3794,7 @@ pub mod pipeline {
     use super::stats;
     use super::vertex_pack;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
     // What the hooks know about one block state.
@@ -3471,6 +3825,24 @@ pub mod pipeline {
 
     pub fn active() -> bool {
         ACTIVE.load(Ordering::Relaxed)
+    }
+
+    // v5: the section the camera is in (set by the render hook every frame); the mesher threads read it to pick the LOD.
+    static CAMERA_SECTION: [AtomicI32; 3] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
+
+    pub fn set_camera(camera: [f64; 3]) {
+        for (slot, value) in CAMERA_SECTION.iter().zip(camera) {
+            slot.store((value / 16.0).floor().clamp(i32::MIN as f64, i32::MAX as f64) as i32, Ordering::Relaxed);
+        }
+    }
+
+    pub fn camera_section() -> [i32; 3] {
+        [0, 1, 2].map(|i| CAMERA_SECTION[i].load(Ordering::Relaxed))
+    }
+
+    // The LOD level a section at `pos` gets now (0 when Distance LOD is OFF).
+    pub fn lod_for(pos: [i32; 3]) -> u8 {
+        engine::lod_level(pos, camera_section())
     }
 
     // Fills the opacity / special-shape tables once the game's block states are known.
@@ -3574,7 +3946,6 @@ pub mod pipeline {
     }
 
     // Allocation slots of one resident section.
-    const TERRAIN_OPAQUE: usize = 0;
     const TERRAIN_TRANSLUCENT: usize = 1;
     const SPECIAL_OPAQUE: usize = 2;
     const SPECIAL_TRANSLUCENT: usize = 3;
@@ -3791,6 +4162,7 @@ pub mod pipeline {
 pub fn on_frame(elapsed: Duration, read: impl Fn(&str) -> Option<String>) {
     config::sync(read);
     stats::record_frame(elapsed);
+    adaptive::on_frame(stats::snapshot().frame_ms);
     stats::roll();
 }
 
@@ -3798,6 +4170,8 @@ pub fn on_frame(elapsed: Duration, read: impl Fn(&str) -> Option<String>) {
 pub fn settings_buttons() -> Vec<String> {
     let mut buttons: Vec<String> = (0..config::TOGGLES.len()).map(config::label).collect();
     buttons.push(config::lod_label());
+    buttons.push(config::fps_label());
+    buttons.push(presets::label());
     buttons
 }
 
@@ -3806,7 +4180,24 @@ pub fn flip_any(button: usize) -> Option<(&'static str, &'static str)> {
     if button < config::TOGGLES.len() {
         return flip(button).map(|(key, on)| (key, config::stored(on)));
     }
-    (button == config::TOGGLES.len()).then(|| (config::LOD_KEY, config::cycle_lod_distance()))
+    match button.checked_sub(config::TOGGLES.len()) {
+        Some(0) => Some((config::LOD_KEY, config::cycle_lod_distance())),
+        Some(1) => Some((config::FPS_KEY, config::cycle_target_fps())),
+        _ => None,
+    }
+}
+
+// v5: a click on any settings button: every (key, value) to keep (the preset button changes many options at once).
+pub fn click(button: usize) -> Vec<(&'static str, &'static str)> {
+    if button == config::TOGGLES.len() + 2 {
+        return presets::cycle();
+    }
+    flip_any(button).into_iter().collect()
+}
+
+// v5: the F9 key: the next preset.
+pub fn cycle_preset() -> Vec<(&'static str, &'static str)> {
+    presets::cycle()
 }
 
 // A click on settings button `button`: flips the option; returns the (key, new value) to keep.
@@ -3830,9 +4221,11 @@ pub fn mode_name() -> &'static str {
 
 pub fn hud_lines(fps: f32) -> Vec<String> {
     let s = stats::snapshot();
+    let frames = frame_log::summary();
     vec![
-        format!("{NAME} {VERSION}"),
+        format!("{NAME} {VERSION} [{}]", presets::current_name()),
         format!("{fps:.0} FPS ({:.1} ms)", s.frame_ms),
+        format!("Avg {:.0} FPS | 1% low {:.0} FPS | worst {:.1} ms", frames.avg_fps(), frames.low_fps(), frames.max_ms),
         format!(
             "Sections culled: {}/{} ({:.0}%)",
             s.sections_culled,
@@ -3880,6 +4273,12 @@ pub fn hud_lines(fps: f32) -> Vec<String> {
         ),
         format!("Special blocks: {} | quads: {}", on_off(config::SPECIAL_BLOCKS), s.special_quads),
         format!(
+            "Adaptive LOD: {} | target {} FPS | distance {} ch",
+            on_off(config::ADAPTIVE_LOD),
+            config::target_fps(),
+            config::lod_distance()
+        ),
+        format!(
             "GPU arena: {:.1}/{:.1} MiB ({:.0}%)",
             s.arena_used as f32 / MIB,
             s.arena_capacity as f32 / MIB,
@@ -3889,6 +4288,13 @@ pub fn hud_lines(fps: f32) -> Vec<String> {
 }
 
 const MIB: f32 = 1024.0 * 1024.0;
+
+// Rounded average of `n` packed light values (sky in the high nibble, block light in the low one); None when n == 0.
+pub(crate) fn average_light(sky: u32, blk: u32, n: u32) -> Option<u8> {
+    let s = (sky + n / 2).checked_div(n)?;
+    let b = (blk + n / 2).checked_div(n)?;
+    Some(((s as u8) << 4) | (b as u8))
+}
 
 // Colour of the GPU arena line on the F8 screen: green, yellow above 75 %, red above 90 % full.
 pub fn arena_color() -> u32 {
@@ -4153,10 +4559,14 @@ mod tests {
                 }
             }
         }
-        let seq = greedy_mesh::mesh_section(&s, &Neighbors::default(), &props(), None, true, Execution::Sequential);
-        let par = greedy_mesh::mesh_section(&s, &Neighbors::default(), &props(), None, true, Execution::Parallel);
+        // Both blocks opaque: the shared plane at x = 7 / 8 is hidden, so only the outer shell is left
+        // (-X: 1, +X: 1, and the two blocks' own top / bottom / front / back faces: 4 + 4).
+        let mut p = props();
+        p.set_opaque(3, true);
+        let seq = greedy_mesh::mesh_section(&s, &Neighbors::default(), &p, None, true, Execution::Sequential);
+        let par = greedy_mesh::mesh_section(&s, &Neighbors::default(), &p, None, true, Execution::Parallel);
         assert_eq!(seq.quads, par.quads);
-        assert_eq!(seq.quad_count(), 11);
+        assert_eq!(seq.quad_count(), 10);
         assert_eq!(seq.quads.iter().map(|q| q.area()).sum::<u32>(), seq.source_faces);
     }
 
@@ -4225,7 +4635,7 @@ mod tests {
         assert_eq!(packed.vertex_bytes().len(), 24 * 8);
         assert_eq!(packed.index_bytes().len(), 36 * 2);
         let first = vertex_pack::unpack(packed.vertices[0]);
-        assert_eq!(first.block, STONE as u16);
+        assert_eq!(first.block, STONE);
     }
 
     #[test]
@@ -4411,15 +4821,19 @@ mod tests {
 
     #[test]
     fn v3_options_defaults_and_buttons() {
-        assert_eq!(config::TOGGLES.len(), 10);
+        assert_eq!(config::TOGGLES.len(), 11);
+        assert_eq!(config::TOGGLES[config::ADAPTIVE_LOD].0, "adaptive_lod");
         assert_eq!(config::TOGGLES[config::SPECIAL_BLOCKS].0, "special_blocks");
         assert_eq!(config::TOGGLES[config::SMOOTH_LIGHTING].0, "smooth_lighting");
         assert_eq!(config::TOGGLES[config::DISTANCE_LOD].0, "distance_lod");
         assert_eq!(config::TOGGLES[config::DRAW_BATCHING].0, "draw_batching");
-        assert_eq!(settings_buttons().len(), config::TOGGLES.len() + 1);
-        let last = settings_buttons().pop().unwrap_or_default();
-        assert!(last.starts_with("LOD distance:"), "{last}");
-        assert_eq!(VERSION, "4.0.0");
+        // toggles, then the LOD distance, the target FPS and the preset button.
+        assert_eq!(settings_buttons().len(), config::TOGGLES.len() + 3);
+        let buttons = settings_buttons();
+        assert!(buttons[config::TOGGLES.len()].starts_with("LOD distance:"), "{buttons:?}");
+        assert!(buttons[config::TOGGLES.len() + 1].starts_with("Target FPS"), "{buttons:?}");
+        assert!(buttons[config::TOGGLES.len() + 2].starts_with("Preset:"), "{buttons:?}");
+        assert_eq!(VERSION, "5.0.0");
     }
 
     #[test]
@@ -4448,8 +4862,8 @@ mod tests {
 
         on_frame(Duration::from_millis(8), |_| None);
         let lines = hud_lines(120.0);
-        assert!(lines[2].starts_with("Sections culled: 1/1"), "{lines:?}");
-        assert!(lines[3].starts_with("Faces hidden:"), "{lines:?}");
+        assert!(lines[3].starts_with("Sections culled: 1/1"), "{lines:?}");
+        assert!(lines[4].starts_with("Faces hidden:"), "{lines:?}");
 
 
         // Mesher: greedy + cache (same global options, so it lives in this test).
@@ -4569,6 +4983,191 @@ mod tests {
         // A block edit drops the meshes of that section and its neighbours.
         pipeline::on_block_changed([1, 1, 1]);
         assert_eq!(pipeline::resident_sections(), 0);
+
+        // v5: presets, adaptive LOD, camera driven LOD (global options, so they live in this test too).
+        config::set_lod_distance(12);
+        for (i, preset) in presets::PRESETS.iter().enumerate() {
+            let changes = presets::apply(i);
+            assert_eq!(presets::current(), Some(i), "{}", preset.name);
+            assert!(changes.iter().any(|(k, _)| *k == "lod_distance"), "{changes:?}");
+            assert!(!changes.iter().any(|(k, _)| *k == "hud"), "a preset never touches the HUD option");
+            assert!(config::enabled(config::HUD));
+        }
+        assert_eq!(mode_name(), "Vanilla", "the last preset switches everything off");
+        assert!(config::enabled(config::HUD));
+        presets::apply(1);
+        assert_eq!(presets::label(), "Preset: Balanced");
+        assert_eq!(mode_name(), "Greedy meshing");
+        config::set(config::SMOOTH_LIGHTING, false);
+        assert_eq!(presets::current_name(), "Custom");
+        assert!(presets::cycle().len() > 5);
+        assert_eq!(presets::current_name(), "Quality");
+        assert_eq!(config::base_lod_distance(), 24);
+        let button = config::TOGGLES.len() + 2;
+        assert!(settings_buttons()[button].ends_with("Quality"));
+        assert!(!click(button).is_empty());
+        assert_eq!(presets::current_name(), "Balanced");
+        assert_eq!(click(99), Vec::<(&str, &str)>::new());
+        assert_eq!(click(config::DRAW_BATCHING), vec![("draw_batching", "false")]);
+        assert_eq!(click(config::DRAW_BATCHING), vec![("draw_batching", "true")]);
+        let fps = click(config::TOGGLES.len() + 1);
+        assert_eq!(fps, vec![("target_fps", "75")]);
+        assert_eq!(config::target_fps(), 75);
+        config::set_target_fps(60);
+
+        // The adaptive distance never exceeds the player's distance and only applies while the option is ON.
+        presets::apply(1);
+        config::set(config::ADAPTIVE_LOD, true);
+        config::set_adaptive_lod_distance(6);
+        assert_eq!(config::lod_distance(), 6);
+        assert!(config::lod_label().contains("(now 6)"), "{}", config::lod_label());
+        config::set_adaptive_lod_distance(40);
+        assert_eq!(config::lod_distance(), 12);
+        config::set_adaptive_lod_distance(8);
+        config::set(config::ADAPTIVE_LOD, false);
+        assert_eq!(config::lod_distance(), 12);
+        // The camera decides the LOD of sections the mesher threads work on.
+        pipeline::set_camera([8.0, 8.0, 8.0]);
+        assert_eq!(pipeline::camera_section(), [0, 0, 0]);
+        assert_eq!(pipeline::lod_for([0, 0, 0]), 0);
+        assert!(pipeline::lod_for([30, 0, 0]) >= 2);
+        pipeline::set_camera([-1.0, -17.0, 100.0]);
+        assert_eq!(pipeline::camera_section(), [-1, -2, 6]);
+        pipeline::set_camera([0.0; 3]);
+        // The F9 key and the HUD show the preset.
+        presets::apply(1);
+        assert!(hud_lines(60.0)[0].starts_with("Horizon Rust Optimizer 5.0.0 [Balanced]"));
+        assert!(hud_lines(60.0).iter().any(|l| l.starts_with("Adaptive LOD: OFF")));
+        assert!(!cycle_preset().is_empty());
+        assert_eq!(presets::current_name(), "Performance");
+        assert!(hud_lines(60.0).iter().any(|l| l.starts_with("Adaptive LOD: ON | target 60 FPS")));
+        presets::apply(1);
+    }
+
+    #[test]
+    fn adaptive_rule_lowers_and_raises_with_hysteresis() {
+        use adaptive::{decide, Decision};
+        // 60 FPS target = 16.67 ms.
+        assert_eq!(decide(16.0, 60, 12, 12), Decision::Keep);
+        assert_eq!(decide(17.5, 60, 12, 12), Decision::Keep, "inside the 10 % band");
+        assert_eq!(decide(25.0, 60, 12, 12), Decision::Lower(8));
+        assert_eq!(decide(25.0, 60, 6, 12), Decision::Lower(4));
+        assert_eq!(decide(25.0, 60, 4, 12), Decision::Keep, "already at the closest distance");
+        assert_eq!(decide(5.0, 60, 8, 12), Decision::Raise(12));
+        assert_eq!(decide(5.0, 60, 12, 12), Decision::Keep, "never above the player's distance");
+        assert_eq!(decide(5.0, 60, 12, 14), Decision::Raise(14), "capped at the player's own value");
+        assert_eq!(decide(13.0, 60, 8, 12), Decision::Keep, "between the two limits");
+        assert_eq!(decide(f32::NAN, 60, 8, 12), Decision::Keep);
+        assert_eq!(decide(0.0, 60, 8, 12), Decision::Keep);
+        assert_eq!(decide(25.0, 0, 8, 12), Decision::Keep);
+    }
+
+    #[test]
+    fn adaptive_controller_waits_between_changes() {
+        use adaptive::{Controller, Decision, COOLDOWN, INTERVAL};
+        let mut c = Controller::new();
+        let mut current = 12u8;
+        let mut changes = 0;
+        // 4 seconds worth of terrible frames: one change per (COOLDOWN + 1) looks at most.
+        for _ in 0..INTERVAL * 8 {
+            if let Decision::Lower(v) = c.tick(40.0, 60, current, 12) {
+                current = v;
+                changes += 1;
+            }
+        }
+        assert_eq!(changes, 2, "8 looks, a change needs 1 look + {COOLDOWN} cooldown looks: looks 1 and 5");
+        assert_eq!(current, 6);
+        // Nothing happens between two looks.
+        let mut quiet = Controller::new();
+        for _ in 0..INTERVAL - 1 {
+            assert_eq!(quiet.tick(40.0, 60, 12, 12), Decision::Keep);
+        }
+        assert_eq!(quiet.tick(40.0, 60, 12, 12), Decision::Lower(8));
+    }
+
+    #[test]
+    fn frame_log_reports_average_low_and_worst() {
+        let mut log = frame_log::FrameLog::new();
+        assert_eq!(log.summary(), frame_log::Summary::default());
+        for _ in 0..99 {
+            log.push(10.0);
+        }
+        log.push(50.0);
+        let s = log.summary();
+        assert_eq!(s.samples, 100);
+        assert!((s.avg_ms - 10.4).abs() < 1e-3, "{s:?}");
+        assert_eq!(s.max_ms, 50.0);
+        assert_eq!(s.p99_ms, 10.0, "rank 99 of 100");
+        assert!((s.avg_fps() - 96.15).abs() < 0.1);
+        assert!((s.low_fps() - 100.0).abs() < 1e-3);
+        // Garbage is ignored, huge hitches are capped, the ring forgets old frames.
+        log.push(f32::NAN);
+        log.push(-1.0);
+        log.push(0.0);
+        assert_eq!(log.summary().samples, 100);
+        log.push(1.0e9);
+        assert_eq!(log.summary().max_ms, 5000.0);
+        for _ in 0..frame_log::CAPACITY {
+            log.push(4.0);
+        }
+        let s = log.summary();
+        assert_eq!((s.samples, s.avg_ms, s.max_ms), (frame_log::CAPACITY, 4.0, 4.0));
+        log.clear();
+        assert_eq!(log.summary().samples, 0);
+    }
+
+    #[test]
+    fn option_values_are_parsed_forgivingly() {
+        for yes in ["true", "TRUE", " True ", "1", "on", "Yes"] {
+            assert_eq!(config::parse_bool(yes), Some(true), "{yes}");
+        }
+        for no in ["false", "False", "0", "off", " OFF", "no"] {
+            assert_eq!(config::parse_bool(no), Some(false), "{no}");
+        }
+        for junk in ["", "maybe", "2", "tru"] {
+            assert_eq!(config::parse_bool(junk), None, "{junk}");
+        }
+    }
+
+    #[test]
+    fn preset_tables_are_consistent() {
+        for p in presets::PRESETS {
+            assert!(config::LOD_CHOICES.iter().any(|&(v, _)| v == p.lod), "{} LOD {}", p.name, p.lod);
+            assert_eq!(p.off & !presets::MASK, 0, "{} must not touch the HUD", p.name);
+            if let Some(fps) = p.target_fps {
+                assert!(config::FPS_CHOICES.iter().any(|&(v, _)| v == fps), "{} FPS {}", p.name, fps);
+            }
+        }
+        // All presets are different from each other, otherwise the cycle gets stuck.
+        for (i, a) in presets::PRESETS.iter().enumerate() {
+            for b in &presets::PRESETS[i + 1..] {
+                assert!(a.off != b.off || a.lod != b.lod, "{} == {}", a.name, b.name);
+            }
+        }
+        assert_eq!(presets::MASK & (1 << config::HUD), 0);
+    }
+
+    #[test]
+    fn every_version_string_agrees() {
+        let cargo = env!("CARGO_PKG_VERSION");
+        assert_eq!(cargo, VERSION);
+        let manifest = include_str!("horizon-mixin.toml");
+        assert!(manifest.contains(&format!("version = \"{VERSION}\"")), "horizon-mixin.toml has another version");
+        assert!(manifest.contains(&format!("id = \"{ID}\"")));
+        for key in KEYS {
+            assert!(!key[0].is_empty() && !key[1].is_empty() && key[2].starts_with("key.keyboard."), "{key:?}");
+        }
+        // The mixin hooks only call functions that exist (a typo would only show when Horizon is built).
+        for (file, needles) in [
+            (include_str!("key.rs"), &["cycle_preset", "toggle_hud"][..]),
+            (include_str!("click.rs"), &["m::click("][..]),
+            (include_str!("mesher_hook.rs"), &["lod_for"][..]),
+            (include_str!("render_hook.rs"), &["set_camera"][..]),
+        ] {
+            for needle in needles {
+                assert!(file.contains(needle), "{needle}");
+            }
+        }
     }
 
     // ----- v4 -----
@@ -4742,5 +5341,237 @@ mod tests {
         assert_eq!(batches.iter().map(|b| b.commands.len()).sum::<usize>(), 4);
         assert_eq!(batches[0].command_bytes().len(), batches[0].commands.len() * 20);
         assert_eq!(batches[0].commands[1].first_instance, 1);
+    }
+}
+
+// Randomised invariants (v5): the meshers are compared with a naive reference on many random sections.
+#[cfg(test)]
+mod fuzz_tests {
+    use super::face_cull::*;
+    use super::greedy_mesh::{self, axes};
+    use super::section::*;
+    use std::collections::HashSet;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    // 1, 2 opaque; 3 translucent (shows its twins); 4 translucent (hides its twins).
+    fn props() -> BlockProps {
+        let mut p = BlockProps::with_opaque([1, 2]);
+        p.set_cull_same(4, true);
+        p
+    }
+
+    fn random_section(rng: &mut Rng, density: u64) -> Section {
+        let mut s = Section::empty();
+        for y in 0..SIZE {
+            for z in 0..SIZE {
+                for x in 0..SIZE {
+                    if rng.below(100) < density {
+                        s.set(x, y, z, 1 + rng.below(4) as BlockId);
+                    }
+                }
+            }
+        }
+        s
+    }
+
+    // Terrain-like section: big flat areas, which is where greedy meshing actually merges.
+    fn layered_section(rng: &mut Rng) -> Section {
+        let mut s = Section::empty();
+        for y in 0..SIZE {
+            let id = if y < 4 { 1 } else if y < 8 { 1 + rng.below(4) as BlockId } else { 0 };
+            for z in 0..SIZE {
+                for x in 0..SIZE {
+                    if id != 0 && rng.below(100) < 97 {
+                        s.set(x, y, z, id);
+                    }
+                }
+            }
+        }
+        s
+    }
+
+    fn reference_faces(s: &Section, nb: &Neighbors<'_>, props: &BlockProps) -> HashSet<(u8, usize, usize, usize)> {
+        let mut out = HashSet::new();
+        for y in 0..SIZE {
+            for z in 0..SIZE {
+                for x in 0..SIZE {
+                    let id = s.get(x, y, z);
+                    if id == AIR {
+                        continue;
+                    }
+                    for face in Face::ALL {
+                        let [dx, dy, dz] = face.offset();
+                        let (nx, ny, nz) = (x as i32 + dx, y as i32 + dy, z as i32 + dz);
+                        let inside = [nx, ny, nz].iter().all(|v| (0..SIZE as i32).contains(v));
+                        let other = if inside {
+                            Some(s.get(nx as usize, ny as usize, nz as usize))
+                        } else {
+                            nb.get(face).map(|o| {
+                                o.get(nx.rem_euclid(16) as usize, ny.rem_euclid(16) as usize, nz.rem_euclid(16) as usize)
+                            })
+                        };
+                        let hidden = other.is_some_and(|o| props.is_opaque(o) || (o == id && props.hides_same(id)));
+                        if !hidden {
+                            out.insert((face as u8, x, y, z));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn quad_cells(q: &greedy_mesh::Quad) -> Vec<(u8, usize, usize, usize)> {
+        let (n, u, v) = axes(q.face);
+        let base = [q.x as usize, q.y as usize, q.z as usize];
+        let mut cells = Vec::new();
+        for i in 0..q.w as usize {
+            for j in 0..q.h as usize {
+                let mut c = base;
+                c[u] += i;
+                c[v] += j;
+                debug_assert!(c[n] < SIZE);
+                cells.push((q.face as u8, c[0], c[1], c[2]));
+            }
+        }
+        cells
+    }
+
+    #[test]
+    fn greedy_covers_exactly_the_visible_faces() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let props = props();
+        let neighbor = random_section(&mut rng, 70);
+        let solid = Section::filled(1);
+        for case in 0..60 {
+            let section = match case % 3 {
+                0 => {
+                    let d = 10 + rng.below(85);
+                    random_section(&mut rng, d)
+                }
+                1 => layered_section(&mut rng),
+                _ => random_section(&mut rng, 100),
+            };
+            let nb = match case % 4 {
+                0 => Neighbors::default(),
+                1 => Neighbors::default().with(Face::PosX, &neighbor).with(Face::NegY, &solid),
+                2 => Neighbors::default().with(Face::PosZ, &solid).with(Face::NegZ, &neighbor).with(Face::PosY, &neighbor),
+                _ => Neighbors::default().with(Face::NegX, &neighbor),
+            };
+            let want = reference_faces(&section, &nb, &props);
+            let seq = greedy_mesh::mesh_section(&section, &nb, &props, None, true, Execution::Sequential);
+            let par = greedy_mesh::mesh_section(&section, &nb, &props, None, true, Execution::Parallel);
+            assert_eq!(seq.quads, par.quads, "case {case}: parallel differs from sequential");
+            assert_eq!(seq.source_faces as usize, want.len(), "case {case}: face count");
+            let mut seen = HashSet::new();
+            for q in &seq.quads {
+                assert!(q.w >= 1 && q.h >= 1 && q.w <= 16 && q.h <= 16, "case {case}: bad size {q:?}");
+                for cell in quad_cells(q) {
+                    assert!(seen.insert(cell), "case {case}: cell {cell:?} covered twice");
+                    assert_eq!(section.get(cell.1, cell.2, cell.3), q.block, "case {case}: mixed blocks in {q:?}");
+                }
+            }
+            assert_eq!(seen, want, "case {case}: quads do not cover exactly the visible faces");
+            let mask = compute_mask(&section, &nb, &props, Execution::Parallel);
+            assert_eq!(mask.visible_faces as usize, want.len());
+        }
+    }
+
+    #[test]
+    fn mesh_without_culling_covers_every_face() {
+        let mut rng = Rng(42);
+        let props = props();
+        for _ in 0..10 {
+            let section = random_section(&mut rng, 40);
+            let blocks = section.blocks().iter().filter(|&&b| b != AIR).count();
+            let mesh = greedy_mesh::mesh_section(&section, &Neighbors::default(), &props, None, false, Execution::Sequential);
+            assert_eq!(mesh.source_faces as usize, blocks * 6);
+            assert_eq!(mesh.quads.iter().map(|q| q.area() as usize).sum::<usize>(), blocks * 6);
+        }
+    }
+
+    #[test]
+    fn lod_meshes_stay_inside_the_section() {
+        let mut rng = Rng(7);
+        let props = props();
+        for case in 0..30 {
+            let section = if case % 2 == 0 { layered_section(&mut rng) } else { random_section(&mut rng, 60) };
+            for level in 1..=super::lod_mesher::MAX_LEVEL {
+                let mesh = super::lod_mesher::mesh_section(&section, &Neighbors::default(), &props, None, level);
+                for q in &mesh.quads {
+                    assert!(q.w >= 1 && q.h >= 1, "case {case} level {level}: empty quad {q:?}");
+                    for c in q.corners() {
+                        assert!(c.iter().all(|&v| v <= 16), "case {case} level {level}: corner outside {q:?}");
+                    }
+                    let packed = super::vertex_pack::pack_quad(q);
+                    assert_eq!(packed.len(), 4);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_meshes_have_valid_indices() {
+        let mut rng = Rng(99);
+        let props = props();
+        for _ in 0..20 {
+            let section = random_section(&mut rng, 50);
+            let mesh = greedy_mesh::mesh_section(&section, &Neighbors::default(), &props, None, true, Execution::Sequential);
+            let packed = super::vertex_pack::pack_mesh(&mesh);
+            assert_eq!(packed.vertex_count() as usize, mesh.quads.len() * 4);
+            assert_eq!(packed.index_count() as usize, mesh.quads.len() * 6);
+            let bytes = packed.index_bytes();
+            let stride = if packed.indices.is_u16() { 2 } else { 4 };
+            assert_eq!(bytes.len(), packed.index_count() as usize * stride);
+        }
+    }
+
+    #[test]
+    fn arena_never_hands_out_overlapping_ranges() {
+        use super::gpu_arena::{Allocation, Arena, MeshAlloc};
+        let mut rng = Rng(2024);
+        let props = props();
+        let mut arena = Arena::with_page_sizes(1 << 16, 1 << 15);
+        let mut live: Vec<MeshAlloc> = Vec::new();
+        let overlaps = |a: &Allocation, b: &Allocation| a.page == b.page && a.offset < b.offset + b.size && b.offset < a.offset + a.size;
+        for frame in 0..300u64 {
+            arena.begin_frame(frame);
+            for _ in 0..rng.below(4) {
+                let density = 5 + rng.below(30);
+                let section = random_section(&mut rng, density);
+                let mesh = greedy_mesh::mesh_section(&section, &Neighbors::default(), &props, None, true, Execution::Sequential);
+                let packed = super::vertex_pack::pack_mesh(&mesh);
+                if let Some(alloc) = arena.alloc_mesh(&packed) {
+                    assert_eq!(alloc.vertices.offset % 8, 0);
+                    assert_eq!(alloc.indices.offset % 8, 0);
+                    live.push(alloc);
+                }
+            }
+            if !live.is_empty() && rng.below(3) != 0 {
+                let i = rng.below(live.len() as u64) as usize;
+                arena.free_mesh(live.swap_remove(i));
+            }
+            for i in 0..live.len() {
+                for j in i + 1..live.len() {
+                    assert!(!overlaps(&live[i].vertices, &live[j].vertices), "vertex ranges overlap at frame {frame}");
+                    assert!(!overlaps(&live[i].indices, &live[j].indices), "index ranges overlap at frame {frame}");
+                }
+            }
+            let _ = arena.take_uploads();
+        }
     }
 }

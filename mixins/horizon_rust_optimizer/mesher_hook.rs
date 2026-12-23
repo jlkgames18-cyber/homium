@@ -27,6 +27,6 @@ fn horizon_rust_optimizer_mesh(
         }
     };
     let snapshot = m::pipeline::SectionSnapshot::capture(pos, None, sample);
-    m::pipeline::on_section_meshed(&snapshot, 0);
+    m::pipeline::on_section_meshed(&snapshot, m::pipeline::lod_for(pos));
     mesh
 }

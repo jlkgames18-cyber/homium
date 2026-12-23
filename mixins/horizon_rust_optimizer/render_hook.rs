@@ -40,6 +40,8 @@ fn horizon_rust_optimizer_draw(device: &wgpu::Device, queue: &wgpu::Queue, camer
         }
     }
 
+    // The mesher threads pick the LOD of every section from this (also when draw batching is OFF).
+    m::pipeline::set_camera([camera.x, camera.y, camera.z]);
     if !m::pipeline::active() || !m::config::enabled(m::config::DRAW_BATCHING) {
         return;
     }

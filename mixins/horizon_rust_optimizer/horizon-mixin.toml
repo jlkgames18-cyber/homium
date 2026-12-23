@@ -1,6 +1,6 @@
 [mod]
 id = "horizon_rust_optimizer"
-version = "4.0.0"
+version = "5.0.0"
 priority = 100
 
 # v3 hooked only Horizon's native hook points (native_frame / native_hud / native_key / native_mods /
