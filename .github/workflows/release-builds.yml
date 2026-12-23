@@ -46,14 +46,14 @@ jobs:
         run: |
           git init horizon
           cd horizon
-          git remote add origin https://github.com
+          git remote add origin https://github.com/horizon-rust/horizon.git
           git fetch --depth 1 origin ba6344a59cb9e755b730dcf02285fc0d33b97d3c
           git checkout FETCH_HEAD
           cd ..
 
           git init horizon-mixins
           cd horizon-mixins
-          git remote add origin https://github.com
+          git remote add origin https://github.com/horizon-rust/horizon-mixins.git
           git fetch --depth 1 origin d9c83d7096b7ea5b83678da2efdfd6161f74997e
           git checkout FETCH_HEAD
           cd ..
