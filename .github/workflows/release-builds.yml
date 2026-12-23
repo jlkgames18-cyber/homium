@@ -12,6 +12,7 @@ jobs:
   build:
     name: Build (${{ matrix.os_name }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -26,6 +27,12 @@ jobs:
             out_name: Horizon-Homium-Linux.zip
 
     steps:
+      - name: Disable CRLF conversion
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
       - name: Checkout Homium
         uses: actions/checkout@v4
         with:
@@ -44,6 +51,7 @@ jobs:
       - name: Clone Pinned Horizon & Horizon-Mixins
         shell: bash
         run: |
+          set -euo pipefail
           git init horizon
           cd horizon
           git remote add origin https://github.com/horizon-rust/horizon.git
@@ -61,25 +69,79 @@ jobs:
       - name: Stage & Build Horizon with Homium
         shell: bash
         run: |
+          set -euo pipefail
           (cd horizon-mixins && cargo fetch --locked)
           (cd horizon && cargo fetch --locked)
           cd homium
-          python3 tools/horizon.py stage --horizon ../horizon
-          python3 tools/horizon.py check --horizon ../horizon
-          python3 tools/horizon.py build --horizon ../horizon
+          python tools/horizon.py stage --horizon ../horizon
+          python tools/horizon.py check --horizon ../horizon
+          python tools/horizon.py build --horizon ../horizon
 
       - name: Package Ready-to-Play Client
         shell: bash
+        env:
+          BIN_NAME: ${{ matrix.bin_name }}
+          OUT_NAME: ${{ matrix.out_name }}
         run: |
+          set -euo pipefail
           mkdir -p dist
-          # البحث عن ملف التشغيل الناتج سواء في مجلد البناء المؤقت أو في horizon/target/release
-          FOUND_BIN=$(find . -type f -name "${{ matrix.bin_name }}" | grep "release" | head -n 1)
+
+          # tools/horizon.py builds with "--profile fast" into homium/target/horizon-cargo,
+          # so the binary lives in .../horizon-cargo/fast/ (NOT in a "release" folder).
+          FOUND_BIN=""
+          for candidate in \
+            "homium/target/horizon-cargo/fast/$BIN_NAME" \
+            "homium/target/horizon-cargo/release/$BIN_NAME" \
+            "homium/target/horizon-cargo/debug/$BIN_NAME"; do
+            if [ -f "$candidate" ]; then
+              FOUND_BIN="$candidate"
+              break
+            fi
+          done
+
+          # Fallback: search anywhere (ignoring cargo's deps/build/incremental dirs)
           if [ -z "$FOUND_BIN" ]; then
-            echo "Error: Could not find compiled binary ${{ matrix.bin_name }}"
+            FOUND_BIN=$(find . -type f -name "$BIN_NAME" \
+              -not -path "*/deps/*" -not -path "*/build/*" \
+              -not -path "*/incremental/*" -not -path "./dist/*" \
+              2>/dev/null | head -n 1 || true)
+          fi
+
+          if [ -z "$FOUND_BIN" ]; then
+            echo "::error::Could not find compiled binary $BIN_NAME"
+            echo "--- target directories ---"
+            find homium/target -maxdepth 3 -type d 2>/dev/null || true
+            echo "--- executables found ---"
+            find homium/target -maxdepth 4 -type f -name "horizon*" 2>/dev/null || true
             exit 1
           fi
-          cp "$FOUND_BIN" "dist/${{ matrix.bin_name }}"
-          7z a "dist/${{ matrix.out_name }}" "./dist/${{ matrix.bin_name }}"
+
+          echo "Using binary: $FOUND_BIN"
+          cp "$FOUND_BIN" "dist/$BIN_NAME"
+          chmod +x "dist/$BIN_NAME" || true
+
+          # Cross-platform zip (keeps the executable bit on Linux, no 7z dependency)
+          python - <<'PY'
+          import os, zipfile
+          bin_name = os.environ["BIN_NAME"]
+          out_name = os.environ["OUT_NAME"]
+          with zipfile.ZipFile(os.path.join("dist", out_name), "w", zipfile.ZIP_DEFLATED) as z:
+              info = zipfile.ZipInfo(bin_name)
+              info.compress_type = zipfile.ZIP_DEFLATED
+              info.external_attr = 0o755 << 16
+              with open(os.path.join("dist", bin_name), "rb") as f:
+                  z.writestr(info, f.read())
+          print("Created", os.path.join("dist", out_name))
+          PY
+
+          ls -la dist
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Horizon-Homium-${{ matrix.os_name }}
+          path: dist/${{ matrix.out_name }}
+          if-no-files-found: error
 
       - name: Upload to GitHub Release
         if: github.event_name == 'release'
