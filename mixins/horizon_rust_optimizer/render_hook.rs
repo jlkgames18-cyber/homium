@@ -44,13 +44,23 @@ fn horizon_rust_optimizer_draw(renderer: &crate::gfx::Renderer, frame: &crate::g
 
     // The mesher threads pick the LOD of every section from this (also when draw batching is OFF).
     m::pipeline::set_camera([camera.x, camera.y, camera.z]);
-    if !m::pipeline::active() || !m::config::enabled(m::config::DRAW_BATCHING) {
-        return;
-    }
     let pages = PAGES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut pages = pages.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // v5.2: switched off / safe mode / Draw batching OFF: give the arena memory back (CPU side and the GPU pages).
+    if !m::pipeline::active() || !m::config::enabled(m::config::DRAW_BATCHING) {
+        if m::pipeline::resident_hint() > 0 {
+            m::pipeline::release_all();
+        }
+        if !pages.is_empty() {
+            pages.clear();
+        }
+        return;
+    }
     let mut backend = Backend { device, queue, pages: &mut pages };
     let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
     // The render distance is in blocks; the optimizer counts sections. Frustum culling is Horizon's own at draw time.
-    m::pipeline::begin_frame(frame, [camera.x, camera.y, camera.z], (distance / 16.0 + 2.0) as f64, |_| true, &mut backend);
+    // A panic in here trips the circuit breaker (safe mode) instead of crashing the renderer.
+    m::guard::run(|| {
+        m::pipeline::begin_frame(frame, [camera.x, camera.y, camera.z], (distance / 16.0 + 2.0) as f64, |_| true, &mut backend);
+    });
 }

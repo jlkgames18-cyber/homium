@@ -7,5 +7,5 @@ fn horizon_rust_optimizer_frame(game: &mut crate::game::Game<'_>, elapsed: std::
     if !on {
         return;
     }
-    m::on_frame(elapsed, |k| game.native_setting(m::ID, k));
+    m::guard::run(|| m::on_frame(elapsed, |k| game.native_setting(m::ID, k)));
 }

@@ -1,6 +1,6 @@
 [package]
 name = "horizon-rust-optimizer"
-version = "5.1.0"
+version = "5.2.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"

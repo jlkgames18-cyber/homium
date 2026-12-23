@@ -23,6 +23,7 @@
 //   special_blocks v4: fluids (levels, smooth corners), cross plants, slabs, stairs, fences: own mesh, never greedy-merged,
 //                never hide the faces of solid blocks, same smooth light
 //   gpu_arena v4: sub-allocation of mesh data inside a few big vertex / index pages (no per-frame buffer churn)
+//   guard     v5.2: circuit breaker (slow frames / panics switch the pipeline off instead of freezing or crashing the game)
 //   pipeline  v4: what the mixin hooks call: tables, mesher / block / render hooks, resident meshes, per-frame draw plan
 //   engine    the facade the mixin hooks and the mesher call (parallel through `par`, honours the options)
 
@@ -32,7 +33,7 @@ use std::time::Duration;
 
 pub const ID: &str = "horizon_rust_optimizer";
 pub const NAME: &str = "Horizon Rust Optimizer";
-pub const VERSION: &str = "5.1.0";
+pub const VERSION: &str = "5.2.0";
 pub const DESCRIPTION: &str =
     "Parallel face culling, greedy meshing, smooth lighting + AO, distance LOD (automatic, adaptive to your FPS target), draw batching, mesh caching, packed vertices, frustum culling, fluid / non-cubic block meshes, a GPU arena allocator, quality presets and frame time statistics.";
 pub const AUTHOR: &str = "Horizon Rust Optimizer contributors";
@@ -2562,7 +2563,7 @@ pub mod engine {
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
     // Sections kept in the mesh cache.
-    const CACHE_CAPACITY: usize = 16384;
+    const CACHE_CAPACITY: usize = 2048;
 
     // Runs `work` on the calling thread: the parallel helpers (`par`) fan out by themselves. (This used to hand the
     // work to a private rayon pool; the call sites stay, so the intent "this is the parallel part" stays visible.)
@@ -2585,7 +2586,7 @@ pub mod engine {
         mesh: Arc<MaterialMesh>,
     }
 
-    const SPECIAL_CAPACITY: usize = 8192;
+    const SPECIAL_CAPACITY: usize = 1024;
 
     fn lock_special() -> MutexGuard<'static, HashMap<[i32; 3], SpecialEntry>> {
         static CACHE: OnceLock<Mutex<HashMap<[i32; 3], SpecialEntry>>> = OnceLock::new();
@@ -3561,9 +3562,9 @@ pub mod gpu_arena {
     use super::vertex_pack::{Indices, PackedMesh, STRIDE_BYTES};
     use std::collections::VecDeque;
 
-    pub const VERTEX_PAGE_BYTES: u64 = 64 << 20;
-    pub const INDEX_PAGE_BYTES: u64 = 32 << 20;
-    pub const MAX_PAGES: usize = 16;
+    pub const VERTEX_PAGE_BYTES: u64 = 16 << 20;
+    pub const INDEX_PAGE_BYTES: u64 = 8 << 20;
+    pub const MAX_PAGES: usize = 8;
     pub const FRAMES_IN_FLIGHT: u64 = 3;
     // Offsets and sizes are multiples of this (wgpu COPY_BUFFER_ALIGNMENT is 4; vertices are 8 bytes).
     pub const ALIGN: u64 = 8;
@@ -3880,6 +3881,141 @@ pub mod gpu_arena {
 }
 
 // ---------------------------------------------------------------------------------------------
+// v5.2: circuit breaker. A slow-frame streak (the "1 FPS" case) or a panic in any hook switches the whole
+// pipeline off (safe mode = plain Horizon) instead of freezing or crashing the game. Any click on the mod's
+// settings page (or F9) resets it and tries again.
+// ---------------------------------------------------------------------------------------------
+pub mod guard {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+
+    // A frame slower than this counts as "slow" ...
+    pub const SLOW_FRAME_MS: f32 = 250.0;
+    // ... and this many in a row (while the pipeline holds meshes) trip the breaker.
+    pub const SLOW_FRAMES_LIMIT: u32 = 20;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Reason {
+        None,
+        SlowFrames,
+        Panic,
+    }
+
+    impl Reason {
+        const fn from_u8(v: u8) -> Self {
+            match v {
+                1 => Reason::SlowFrames,
+                2 => Reason::Panic,
+                _ => Reason::None,
+            }
+        }
+    }
+
+    pub struct Breaker {
+        reason: AtomicU8,
+        slow_run: AtomicU32,
+    }
+
+    impl Default for Breaker {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl Breaker {
+        pub const fn new() -> Self {
+            Self { reason: AtomicU8::new(0), slow_run: AtomicU32::new(0) }
+        }
+
+        pub fn reason(&self) -> Reason {
+            Reason::from_u8(self.reason.load(Ordering::Relaxed))
+        }
+
+        pub fn tripped(&self) -> bool {
+            self.reason() != Reason::None
+        }
+
+        // The first reason wins.
+        pub fn trip(&self, reason: Reason) {
+            let code = match reason {
+                Reason::None => return,
+                Reason::SlowFrames => 1,
+                Reason::Panic => 2,
+            };
+            let _ = self.reason.compare_exchange(0, code, Ordering::Relaxed, Ordering::Relaxed);
+        }
+
+        pub fn reset(&self) {
+            self.reason.store(0, Ordering::Relaxed);
+            self.slow_run.store(0, Ordering::Relaxed);
+        }
+
+        // One finished frame. `loaded`: the pipeline holds meshes (frames slow for other reasons, e.g. the loading
+        // screen, are not blamed on the mod). True when this frame tripped the breaker.
+        pub fn observe(&self, frame_ms: f32, loaded: bool) -> bool {
+            if self.tripped() {
+                return false;
+            }
+            if loaded && frame_ms > SLOW_FRAME_MS {
+                if self.slow_run.fetch_add(1, Ordering::Relaxed) + 1 >= SLOW_FRAMES_LIMIT {
+                    self.trip(Reason::SlowFrames);
+                    return true;
+                }
+            } else {
+                self.slow_run.store(0, Ordering::Relaxed);
+            }
+            false
+        }
+
+        // Runs a hook body; a panic trips the breaker instead of unwinding into the game.
+        pub fn run<R>(&self, work: impl FnOnce() -> R) -> Option<R> {
+            match catch_unwind(AssertUnwindSafe(work)) {
+                Ok(value) => Some(value),
+                Err(_) => {
+                    self.trip(Reason::Panic);
+                    None
+                }
+            }
+        }
+    }
+
+    static BREAKER: Breaker = Breaker::new();
+
+    pub fn tripped() -> bool {
+        BREAKER.tripped()
+    }
+
+    pub fn reset() {
+        BREAKER.reset();
+    }
+
+    pub fn observe(frame_ms: f32) -> bool {
+        let tripped = BREAKER.observe(frame_ms, super::pipeline::resident_hint() > 0);
+        if tripped {
+            super::pipeline::release_all();
+        }
+        tripped
+    }
+
+    // Hook bodies go through this: a panic trips the breaker and releases everything.
+    pub fn run<R>(work: impl FnOnce() -> R) -> Option<R> {
+        let out = BREAKER.run(work);
+        if out.is_none() {
+            super::pipeline::release_all();
+        }
+        out
+    }
+
+    pub fn status() -> Option<&'static str> {
+        match BREAKER.reason() {
+            Reason::None => None,
+            Reason::SlowFrames => Some("SAFE MODE: frames too slow, optimizer paused"),
+            Reason::Panic => Some("SAFE MODE: internal error, optimizer paused"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // v4: automatic wiring (mesher hook -> resident meshes -> GPU arena -> per-frame draw lists)
 // ---------------------------------------------------------------------------------------------
 // The mixin hooks call this module and nothing else:
@@ -3897,7 +4033,7 @@ pub mod pipeline {
     use super::stats;
     use super::vertex_pack;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
     // What the hooks know about one block state.
@@ -3926,8 +4062,45 @@ pub mod pipeline {
         ACTIVE.store(on, Ordering::Relaxed);
     }
 
+    // v5.2: also false while the circuit breaker is tripped (safe mode).
     pub fn active() -> bool {
-        ACTIVE.load(Ordering::Relaxed)
+        ACTIVE.load(Ordering::Relaxed) && !super::guard::tripped()
+    }
+
+    // v5.2 limits. Sections farther than the render distance + EVICT_MARGIN leave the arena (they used to stay
+    // forever: the arena filled up, the per-frame loop grew without bound and the game ended in an OOM crash).
+    pub const EVICT_MARGIN: f64 = 4.0;
+    pub const MAX_RESIDENT: usize = 9000;
+    static RESIDENT: AtomicUsize = AtomicUsize::new(0);
+
+    // How many sections hold arena memory right now (lock-free, for the circuit breaker).
+    pub fn resident_hint() -> usize {
+        RESIDENT.load(Ordering::Relaxed)
+    }
+
+    // Which resident sections must leave: everything beyond `limit2` (squared blocks), then the farthest ones until
+    // at most `cap` remain. Pure, so it can be tested without any global state.
+    pub fn evict_candidates(items: &[([i32; 3], f64)], limit2: f64, cap: usize) -> Vec<[i32; 3]> {
+        let mut doomed: Vec<[i32; 3]> = Vec::new();
+        let mut kept: Vec<([i32; 3], f64)> = Vec::new();
+        for &(pos, dist2) in items {
+            if dist2 > limit2 {
+                doomed.push(pos);
+            } else {
+                kept.push((pos, dist2));
+            }
+        }
+        if kept.len() > cap {
+            kept.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let excess = kept.len() - cap;
+            doomed.extend(kept.into_iter().take(excess).map(|(pos, _)| pos));
+        }
+        doomed
+    }
+
+    // Everything the pipeline holds is dropped (safe mode, the options turned off, new block tables).
+    pub fn release_all() {
+        lock().clear();
     }
 
     // v5: the section the camera is in (set by the render hook every frame); the mesher threads read it to pick the LOD.
@@ -4084,15 +4257,17 @@ pub mod pipeline {
                     self.arena_of(slot).free_mesh(alloc);
                 }
             }
+            RESIDENT.store(self.sections.len(), Ordering::Relaxed);
             true
         }
 
+        // v5.2: fresh arenas (the old ones also held every queued, never flushed upload).
         fn clear(&mut self) {
-            let positions: Vec<[i32; 3]> = self.sections.keys().copied().collect();
-            for pos in positions {
-                self.forget(pos);
-            }
+            self.sections.clear();
+            self.terrain = Arena::new();
+            self.special = Arena::new();
             self.latest = None;
+            RESIDENT.store(0, Ordering::Relaxed);
         }
     }
 
@@ -4104,7 +4279,7 @@ pub mod pipeline {
     // Mesher hook: builds the optimized terrain mesh and the fluid / special-block mesh of a section and
     // moves both into the GPU arena. Returns how many meshes went to the arena (0 = nothing to draw or arena full).
     pub fn on_section_meshed(snapshot: &SectionSnapshot, lod: u8) -> usize {
-        if !active() {
+        if !active() || resident_hint() >= MAX_RESIDENT + MAX_RESIDENT / 4 {
             return 0;
         }
         let guard = tables().read().unwrap_or_else(|p| p.into_inner());
@@ -4125,6 +4300,7 @@ pub mod pipeline {
             stored += allocs[slot].is_some() as usize;
         }
         state.sections.insert(snapshot.pos, Resident { allocs });
+        RESIDENT.store(state.sections.len(), Ordering::Relaxed);
         stored
     }
 
@@ -4192,6 +4368,19 @@ pub mod pipeline {
         );
 
         let limit2 = max_distance * max_distance * 256.0;
+        // v5.2: far sections leave the arena, and the resident set never grows past MAX_RESIDENT.
+        let evict_limit = (max_distance + EVICT_MARGIN) * (max_distance + EVICT_MARGIN) * 256.0;
+        let all: Vec<([i32; 3], f64)> = state
+            .sections
+            .keys()
+            .map(|pos| {
+                let c = |a: usize| pos[a] as f64 * 16.0 + 8.0 - camera[a];
+                (*pos, c(0) * c(0) + c(1) * c(1) + c(2) * c(2))
+            })
+            .collect();
+        for pos in evict_candidates(&all, evict_limit, MAX_RESIDENT) {
+            state.forget(pos);
+        }
         // (distance^2, origin, allocation) per slot.
         let mut lists: [Vec<(f64, [f32; 3], MeshAlloc)>; 4] = Default::default();
         let mut sections = 0u32;
@@ -4266,6 +4455,7 @@ pub fn on_frame(elapsed: Duration, read: impl Fn(&str) -> Option<String>) {
     config::sync(read);
     stats::record_frame(elapsed);
     adaptive::on_frame(stats::snapshot().frame_ms);
+    guard::observe(elapsed.as_secs_f32() * 1000.0);
     stats::roll();
 }
 
@@ -4292,6 +4482,7 @@ pub fn flip_any(button: usize) -> Option<(&'static str, &'static str)> {
 
 // v5: a click on any settings button: every (key, value) to keep (the preset button changes many options at once).
 pub fn click(button: usize) -> Vec<(&'static str, &'static str)> {
+    guard::reset();
     if button == config::TOGGLES.len() + 2 {
         return presets::cycle();
     }
@@ -4300,6 +4491,7 @@ pub fn click(button: usize) -> Vec<(&'static str, &'static str)> {
 
 // v5: the F9 key: the next preset.
 pub fn cycle_preset() -> Vec<(&'static str, &'static str)> {
+    guard::reset();
     presets::cycle()
 }
 
@@ -4325,7 +4517,7 @@ pub fn mode_name() -> &'static str {
 pub fn hud_lines(fps: f32) -> Vec<String> {
     let s = stats::snapshot();
     let frames = frame_log::summary();
-    vec![
+    let mut lines = vec![
         format!("{NAME} {VERSION} [{}]", presets::current_name()),
         format!("{fps:.0} FPS ({:.1} ms)", s.frame_ms),
         format!("Avg {:.0} FPS | 1% low {:.0} FPS | worst {:.1} ms", frames.avg_fps(), frames.low_fps(), frames.max_ms),
@@ -4387,7 +4579,12 @@ pub fn hud_lines(fps: f32) -> Vec<String> {
             s.arena_capacity as f32 / MIB,
             stats::percent(s.arena_used, s.arena_capacity)
         ),
-    ]
+    ];
+    if let Some(status) = guard::status() {
+        lines.push(status.to_string());
+        lines.push("Click any option or press F9 to try again".to_string());
+    }
+    lines
 }
 
 const MIB: f32 = 1024.0 * 1024.0;
@@ -4418,6 +4615,58 @@ fn on_off(option: usize) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn breaker_trips_only_on_a_streak_of_slow_frames_while_loaded() {
+        let b = guard::Breaker::new();
+        for _ in 0..guard::SLOW_FRAMES_LIMIT * 3 {
+            assert!(!b.observe(1000.0, false), "not blamed while nothing is loaded");
+        }
+        for _ in 0..guard::SLOW_FRAMES_LIMIT - 1 {
+            assert!(!b.observe(1000.0, true));
+        }
+        assert!(!b.observe(16.0, true), "a good frame ends the streak");
+        for _ in 0..guard::SLOW_FRAMES_LIMIT - 1 {
+            assert!(!b.observe(1000.0, true));
+        }
+        assert!(b.observe(1000.0, true));
+        assert_eq!(b.reason(), guard::Reason::SlowFrames);
+        assert!(!b.observe(1000.0, true), "reports the trip once");
+        b.reset();
+        assert!(!b.tripped());
+    }
+
+    #[test]
+    fn breaker_turns_a_panic_into_safe_mode() {
+        let b = guard::Breaker::new();
+        assert_eq!(b.run(|| 7), Some(7));
+        let out: Option<()> = b.run(|| panic!("boom"));
+        assert!(out.is_none());
+        assert_eq!(b.reason(), guard::Reason::Panic);
+        b.trip(guard::Reason::SlowFrames);
+        assert_eq!(b.reason(), guard::Reason::Panic, "the first reason wins");
+    }
+
+    #[test]
+    fn eviction_drops_far_sections_and_enforces_the_cap() {
+        let items: Vec<([i32; 3], f64)> = (0..10).map(|i| ([i, 0, 0], (i * i) as f64)).collect();
+        // limit 30: squares above 30 are 36, 49, 64, 81 -> x = 6..9
+        let mut far = pipeline::evict_candidates(&items, 30.0, 100);
+        far.sort();
+        assert_eq!(far, vec![[6, 0, 0], [7, 0, 0], [8, 0, 0], [9, 0, 0]]);
+        // cap 3 of the 6 that remain: the three farthest of them (x = 3, 4, 5) go too
+        let mut capped = pipeline::evict_candidates(&items, 30.0, 3);
+        capped.sort();
+        assert_eq!(capped.len(), 7);
+        assert!(!capped.contains(&[0, 0, 0]) && !capped.contains(&[1, 0, 0]) && !capped.contains(&[2, 0, 0]));
+        assert!(pipeline::evict_candidates(&[], 1.0, 0).is_empty());
+    }
+
+    #[test]
+    fn arena_memory_stays_bounded() {
+        let reserved = gpu_arena::MAX_PAGES as u64 * (gpu_arena::VERTEX_PAGE_BYTES + gpu_arena::INDEX_PAGE_BYTES);
+        assert!(reserved <= 256 << 20, "one arena may reserve at most 256 MiB, got {reserved}");
+    }
     use super::face_cull::*;
     use super::frustum::*;
     use super::section::*;
@@ -4936,7 +5185,7 @@ mod tests {
         assert!(buttons[config::TOGGLES.len()].starts_with("LOD distance:"), "{buttons:?}");
         assert!(buttons[config::TOGGLES.len() + 1].starts_with("Target FPS"), "{buttons:?}");
         assert!(buttons[config::TOGGLES.len() + 2].starts_with("Preset:"), "{buttons:?}");
-        assert_eq!(VERSION, "5.1.0");
+        assert_eq!(VERSION, "5.2.0");
     }
 
     #[test]
@@ -5139,7 +5388,7 @@ mod tests {
         pipeline::set_camera([0.0; 3]);
         // The F9 key and the HUD show the preset.
         presets::apply(1);
-        assert!(hud_lines(60.0)[0].starts_with("Horizon Rust Optimizer 5.1.0 [Balanced]"));
+        assert!(hud_lines(60.0)[0].starts_with("Horizon Rust Optimizer 5.2.0 [Balanced]"));
         assert!(hud_lines(60.0).iter().any(|l| l.starts_with("Adaptive LOD: OFF")));
         assert!(!cycle_preset().is_empty());
         assert_eq!(presets::current_name(), "Performance");

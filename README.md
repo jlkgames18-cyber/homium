@@ -81,7 +81,7 @@ Mesher mode = Greedy meshing (if ON) > Face culling (if ON) > Vanilla. The HUD k
   buffer creation / destruction, so no allocation hitches when flying across chunks.
 * **F8 / options** - new option *Special block optimization* (OFF = special blocks are meshed like plain blocks), a
   `Special blocks: ON | quads: N` line and a `GPU arena: used/reserved MiB (%)` gauge (green, yellow > 75 %, red > 90 %).
-* Package: `python3 tools/package.py` -> `target/horizon_rust_optimizer-5.1.0.hnmod`.
+* Package: `python3 tools/package.py` -> `target/horizon_rust_optimizer-5.2.0.hnmod`.
 
 ### What's new in v5
 
@@ -109,6 +109,13 @@ Mesher mode = Greedy meshing (if ON) > Face culling (if ON) > Vanilla. The HUD k
   stay inside the section, packed meshes have valid indices, and fuzz the GPU arena (no overlapping ranges ever). A test
   also checks that every version string agrees and that the mixin hook files call functions that exist.
 * **CI** - `.github/workflows/ci.yml` runs the tests (release and debug), `clippy -D warnings` and builds the `.hnmod`.
+
+### What's new in v5.2 (stability)
+
+* **No more "1 FPS, then crash"** - the GPU arena used to keep every section it ever received (nothing was freed when chunks left the loaded area), so memory and the per-frame loop grew until the game froze and ran out of memory. Far sections are now evicted every frame, the resident set is capped and the arena pages are much smaller (<= 192 MiB per arena).
+* **Circuit breaker** - if frames stay slower than 250 ms for 20 frames in a row, or any hook panics, the optimizer pauses itself (plain Horizon keeps running). The F8 HUD shows `SAFE MODE`; click any option or press **F9** to retry.
+* **Draw batching OFF now really means off** - no meshes are built, no memory is queued, the arena is released.
+* **CI** - `ci.yml` runs tests, clippy and stages + checks the mod on the pinned Horizon on every push.
 
 ## Use it from the mesher / camera code
 
@@ -142,7 +149,7 @@ ones hide the face between two of themselves (`set_cull_same`).
 ```bash
 cargo test --release        # 49 unit + randomised tests, no game needed
 cargo clippy --release --all-targets -- -D warnings
-python3 tools/package.py    # target/horizon_rust_optimizer-5.1.0.hnmod (source-only bundle)
+python3 tools/package.py    # target/horizon_rust_optimizer-5.2.0.hnmod (source-only bundle)
 ```
 
 To build it into a custom Horizon executable follow the official native-mod flow:

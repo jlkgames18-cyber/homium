@@ -5,5 +5,5 @@ fn horizon_rust_optimizer_block(game: &mut crate::game::Game<'_>, pos: [i32; 3])
     if !game.native_on(m::ID) {
         return;
     }
-    m::pipeline::on_block_changed(pos);
+    m::guard::run(|| m::pipeline::on_block_changed(pos));
 }

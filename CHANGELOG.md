@@ -1,5 +1,16 @@
 # Changelog
 
+## 5.2.0
+Stability release: fixes the "1 FPS, then crash" behaviour reported in game.
+Root causes found in 5.1.0 and fixed:
+- Fixed (leak -> 1 FPS -> crash): sections that left the loaded area were never removed from the GPU arena. The resident set only grew, the per-frame draw-plan loop grew with it, the arena filled up to 16 pages of 64 MiB (+ 32 MiB index pages, twice) and the game ended out of memory. Sections beyond the render distance + 4 now leave the arena every frame (`pipeline::evict_candidates`), and the resident set is hard-capped (`MAX_RESIDENT = 9000`).
+- Fixed (leak): with *Draw batching* OFF the mesher hook still built meshes and queued uploads that no frame ever flushed. The hook now does nothing while Draw batching is OFF, and the render hook releases the arena (CPU + GPU pages) as soon as it is OFF / the mod is switched off.
+- Fixed (VRAM): arena pages are 16 MiB (vertex) / 8 MiB (index), at most 8 pages per arena (was 64 / 32 MiB x 16): one arena reserves at most 192 MiB. Mesh caches shrink from 16384 / 8192 to 2048 / 1024 sections.
+- Fixed: `State::clear` (new block tables) kept the queued uploads of the old arena; it now starts from fresh arenas.
+- New `guard` module (circuit breaker): 20 frames in a row slower than 250 ms while the optimizer holds meshes, or a panic in any hook, switch the optimizer off (safe mode = plain Horizon, memory released, F8 HUD shows why). Any click on the mod's settings page, or F9, tries again. All hooks (mesher, render, frame, block) run under `guard::run`, so a panic can no longer take down a mesher thread or the renderer.
+- CI: new `.github/workflows/ci.yml` (tests in release + debug, `clippy -D warnings`, `.hnmod` bundle, and `stage` + `cargo check` of the modded pinned Horizon). The release workflow installs the Linux system packages.
+- Tests: 52 -> 56 (breaker, panic safety, eviction / cap, bounded arena memory).
+
 ## 5.1.0
 Build fixes (the mod did not build into Horizon at all before this release):
 - Fixed: `E_MODULE: support modules must be self-contained` - `runtime.rs` used `include_str!` inside its test module and horizon-mixins rejects `include!` / `include_str!` / `include_bytes!` / `mod x;` / `#[path]` anywhere in a support module. Those checks moved to `tests/wiring.rs` (an integration test of the standalone crate); a test there keeps `runtime.rs` self-contained.
