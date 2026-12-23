@@ -48,26 +48,42 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            horizon -> target
+            horizon-mixins -> target
+            homium -> target/horizon-cargo
+          key: ${{ matrix.os_name }}-fast-opt3
+
       - name: Clone Pinned Horizon & Horizon-Mixins
         shell: bash
         run: |
           set -euo pipefail
+          ORG="horizon-rust"
           git init horizon
           cd horizon
-          git remote add origin https://github.com/horizon-rust/horizon.git
+          git remote add origin "https://github.com{ORG}/horizon.git"
           git fetch --depth 1 origin ba6344a59cb9e755b730dcf02285fc0d33b97d3c
           git checkout FETCH_HEAD
           cd ..
 
           git init horizon-mixins
           cd horizon-mixins
-          git remote add origin https://github.com/horizon-rust/horizon-mixins.git
+          git remote add origin "https://github.com{ORG}/horizon-mixins.git"
           git fetch --depth 1 origin d9c83d7096b7ea5b83678da2efdfd6161f74997e
           git checkout FETCH_HEAD
           cd ..
 
       - name: Stage & Build Horizon with Homium
         shell: bash
+        env:
+          CARGO_PROFILE_FAST_OPT_LEVEL: "3"
+          CARGO_PROFILE_FAST_LTO: "thin"
+          CARGO_PROFILE_FAST_CODEGEN_UNITS: "1"
+          CARGO_PROFILE_FAST_DEBUG: "0"
+          CARGO_PROFILE_FAST_STRIP: "symbols"
         run: |
           set -euo pipefail
           (cd horizon-mixins && cargo fetch --locked)
@@ -86,8 +102,6 @@ jobs:
           set -euo pipefail
           mkdir -p dist
 
-          # tools/horizon.py builds with "--profile fast" into homium/target/horizon-cargo,
-          # so the binary lives in .../horizon-cargo/fast/ (NOT in a "release" folder).
           FOUND_BIN=""
           for candidate in \
             "homium/target/horizon-cargo/fast/$BIN_NAME" \
@@ -99,7 +113,6 @@ jobs:
             fi
           done
 
-          # Fallback: search anywhere (ignoring cargo's deps/build/incremental dirs)
           if [ -z "$FOUND_BIN" ]; then
             FOUND_BIN=$(find . -type f -name "$BIN_NAME" \
               -not -path "*/deps/*" -not -path "*/build/*" \
@@ -109,10 +122,6 @@ jobs:
 
           if [ -z "$FOUND_BIN" ]; then
             echo "::error::Could not find compiled binary $BIN_NAME"
-            echo "--- target directories ---"
-            find homium/target -maxdepth 3 -type d 2>/dev/null || true
-            echo "--- executables found ---"
-            find homium/target -maxdepth 4 -type f -name "horizon*" 2>/dev/null || true
             exit 1
           fi
 
@@ -120,7 +129,6 @@ jobs:
           cp "$FOUND_BIN" "dist/$BIN_NAME"
           chmod +x "dist/$BIN_NAME" || true
 
-          # Cross-platform zip (keeps the executable bit on Linux, no 7z dependency)
           python - <<'PY'
           import os, zipfile
           bin_name = os.environ["BIN_NAME"]
