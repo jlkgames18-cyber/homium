@@ -1,19 +1,30 @@
 [mod]
 id = "horizon_rust_optimizer"
-version = "3.0.0"
+version = "4.0.0"
 priority = 100
 
-# Hooks only Horizon's native hook points (native_frame / native_hud / native_key / native_mods /
-# native_settings / native_settings_click), so the launcher can build it on the pinned Horizon commit.
+# v3 hooked only Horizon's native hook points (native_frame / native_hud / native_key / native_mods /
+# native_settings / native_settings_click). v4 adds the automatic wiring into the mesher, the block updates and the
+# renderer (tables, mesher, block, draw): no call site is left for manual merging.
 
 [compatibility]
 horizon_revision = "ba6344a59cb9e755b730dcf02285fc0d33b97d3c"
 
+# The runtime lives in the lowest crate that needs it (the mesher and the renderer are in horizon-client-render);
+# `pub` so horizon-client can reach the SAME statics (options, caches, arena) through the bridge below.
 [[module]]
 id = "runtime"
-file = "crates/horizon-client/src/game.rs"
+file = "crates/horizon-client-render/src/lib.rs"
 name = "horizon_rust_optimizer"
 source = "runtime.rs"
+visibility = "pub"
+
+# horizon-client: `crate::game::horizon_rust_optimizer` is the same module, re-exported.
+[[module]]
+id = "bridge"
+file = "crates/horizon-client/src/game.rs"
+name = "horizon_rust_optimizer"
+source = "bridge.rs"
 
 # Options > Mods: the mod's row and its key.
 [[injection]]
@@ -81,4 +92,52 @@ bindings = [
   { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
   { name = "mod_id", ty = "&str", value = "mod_id" },
   { name = "button", ty = "usize", value = "button" },
+]
+
+# ---- v4: automatic wiring ---------------------------------------------------------------------
+
+# Block facts -> opacity table, "hides its twin" table, fluid blocks (water / lava with their level).
+[[injection]]
+id = "tables"
+kind = "RETURN"
+target = "horizon_client_render::mesher::MeshTables::new"
+helper = "tables_hook.rs"
+bindings = [
+  { name = "tables", ty = "crate::Result<crate::mesher::MeshTables>", value = "$value" },
+]
+
+# Chunk meshing (worker threads): every meshed section also goes through cull + greedy + special blocks into the GPU arena.
+[[injection]]
+id = "mesher"
+kind = "RETURN"
+target = "horizon_client_render::mesher::Mesher<'_>::mesh"
+helper = "mesher_hook.rs"
+bindings = [
+  { name = "mesh", ty = "crate::mesher::SectionMesh", value = "$value" },
+  { name = "region", ty = "&[[Option<&crate::chunk::Chunk>; 3]; 3]", value = "region" },
+  { name = "sy", ty = "i32", value = "sy" },
+]
+
+# Block updates (break / place / server change): `on_block_changed`.
+[[injection]]
+id = "block"
+kind = "HEAD"
+target = "horizon_client::game::remote::Game<'_>::set_block"
+helper = "block_hook.rs"
+bindings = [
+  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
+  { name = "pos", ty = "[i32; 3]", value = "pos" },
+]
+
+# Render loop: arena pages + uploads (wgpu) and the per-frame draw lists (`pipeline::latest()`).
+[[injection]]
+id = "draw"
+kind = "HEAD"
+target = "horizon_client_render::gfx::Renderer::draw_frame"
+helper = "render_hook.rs"
+bindings = [
+  { name = "device", ty = "&wgpu::Device", value = "&self.device" },
+  { name = "queue", ty = "&wgpu::Queue", value = "&self.queue" },
+  { name = "camera", ty = "glam::DVec3", value = "frame.camera" },
+  { name = "distance", ty = "f32", value = "frame.distance" },
 ]

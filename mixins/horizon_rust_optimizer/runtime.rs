@@ -16,6 +16,10 @@
 //   draw_batcher v3: Opaque / Translucent split + one multi-draw indirect batch per material
 //   config    the ON/OFF options shown in Options > Mods
 //   stats     per-frame counters shown on the HUD
+//   special_blocks v4: fluids (levels, smooth corners), cross plants, slabs, stairs, fences: own mesh, never greedy-merged,
+//                never hide the faces of solid blocks, same smooth light
+//   gpu_arena v4: sub-allocation of mesh data inside a few big vertex / index pages (no per-frame buffer churn)
+//   pipeline  v4: what the mixin hooks call: tables, mesher / block / render hooks, resident meshes, per-frame draw plan
 //   engine    the facade the mixin hooks and the mesher call (dedicated rayon pool, honours the options)
 
 use glam::{Mat4, Vec3, Vec4};
@@ -25,9 +29,9 @@ use std::time::Duration;
 
 pub const ID: &str = "horizon_rust_optimizer";
 pub const NAME: &str = "Horizon Rust Optimizer";
-pub const VERSION: &str = "3.0.0";
+pub const VERSION: &str = "4.0.0";
 pub const DESCRIPTION: &str =
-    "Parallel face culling, greedy meshing, smooth lighting + AO, distance LOD, draw batching, mesh caching, packed vertices and frustum culling.";
+    "Parallel face culling, greedy meshing, smooth lighting + AO, distance LOD, draw batching, mesh caching, packed vertices, frustum culling, fluid / non-cubic block meshes and a GPU arena allocator.";
 pub const AUTHOR: &str = "Horizon Rust Optimizer contributors";
 
 // The mod's keys, as Options > Mods lists them: name, label, default key.
@@ -532,6 +536,7 @@ pub mod config {
     pub const SMOOTH_LIGHTING: usize = 6;
     pub const DISTANCE_LOD: usize = 7;
     pub const DRAW_BATCHING: usize = 8;
+    pub const SPECIAL_BLOCKS: usize = 9;
 
     // (key kept in the settings file, label on the button). The index is the option's number.
     pub const TOGGLES: &[(&str, &str)] = &[
@@ -544,6 +549,7 @@ pub mod config {
         ("smooth_lighting", "Smooth lighting"),
         ("distance_lod", "Distance LOD"),
         ("draw_batching", "Draw batching"),
+        ("special_blocks", "Special block optimization"),
     ];
 
     // The LOD distance is a number, not an ON/OFF option: the button after the toggles cycles through
@@ -632,10 +638,14 @@ pub mod stats {
 
     // Collected during a frame, moved to LAST_* by `roll` at the frame's end.
     // 0 sections tested, 1 culled, 2 faces possible, 3 hidden, 4 faces before merging, 5 quads after, 6 cache hits, 7 misses,
-    // 8 triangles vanilla would draw, 9 triangles drawn, 10 LOD sections, 11 draw calls unbatched, 12 draw calls issued.
+    // 8 triangles vanilla would draw, 9 triangles drawn, 10 LOD sections, 11 draw calls unbatched, 12 draw calls issued,
+    // 13 special-block quads (fluids, plants, stairs ...).
     const ZERO: AtomicU64 = AtomicU64::new(0);
-    static ACC: [AtomicU64; 13] = [ZERO; 13];
-    static LAST: [AtomicU64; 13] = [ZERO; 13];
+    static ACC: [AtomicU64; 14] = [ZERO; 14];
+    static LAST: [AtomicU64; 14] = [ZERO; 14];
+    // v4 gauges (not per-frame counters): GPU arena bytes in use / reserved.
+    static ARENA_USED: AtomicU64 = AtomicU64::new(0);
+    static ARENA_CAPACITY: AtomicU64 = AtomicU64::new(0);
     static FRAME_EMA_US: AtomicU64 = AtomicU64::new(0);
 
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -653,6 +663,9 @@ pub mod stats {
         pub lod_sections: u64,
         pub draws_unbatched: u64,
         pub draws: u64,
+        pub special_quads: u64,
+        pub arena_used: u64,
+        pub arena_capacity: u64,
         pub frame_ms: f32,
     }
 
@@ -691,6 +704,16 @@ pub mod stats {
         ACC[12].fetch_add(issued, Ordering::Relaxed);
     }
 
+    pub fn record_special(quads: u64) {
+        ACC[13].fetch_add(quads, Ordering::Relaxed);
+    }
+
+    // GPU arena usage (bytes in use, bytes reserved in pages).
+    pub fn set_arena(used: u64, capacity: u64) {
+        ARENA_USED.store(used, Ordering::Relaxed);
+        ARENA_CAPACITY.store(capacity, Ordering::Relaxed);
+    }
+
     // Smoothed frame time (exponential average, 1/16 weight).
     pub fn record_frame(elapsed: Duration) {
         let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
@@ -725,6 +748,9 @@ pub mod stats {
             lod_sections: LAST[10].load(Ordering::Relaxed),
             draws_unbatched: LAST[11].load(Ordering::Relaxed),
             draws: LAST[12].load(Ordering::Relaxed),
+            special_quads: LAST[13].load(Ordering::Relaxed),
+            arena_used: ARENA_USED.load(Ordering::Relaxed),
+            arena_capacity: ARENA_CAPACITY.load(Ordering::Relaxed),
             frame_ms: FRAME_EMA_US.load(Ordering::Relaxed) as f32 / 1000.0,
         }
     }
@@ -992,7 +1018,7 @@ pub mod greedy_mesh {
         }
     }
 
-    fn light_at(light: &[u8], p: [i32; 3]) -> Option<u8> {
+    pub(super) fn light_at(light: &[u8], p: [i32; 3]) -> Option<u8> {
         let size = SIZE as i32;
         if p.iter().all(|&v| (0..size).contains(&v)) {
             Some(light[index(p[0] as usize, p[1] as usize, p[2] as usize)])
@@ -1952,6 +1978,9 @@ pub mod draw_batcher {
     pub struct BatchPlan {
         pub opaque: MaterialBatch,
         pub translucent: MaterialBatch,
+        // v4: fluids and non-cubic blocks (vertices in `special_blocks` layout: own shader / pipeline).
+        pub special_opaque: MaterialBatch,
+        pub special_translucent: MaterialBatch,
         // Batching option on: one multi-draw per material. Off: one draw per section and material.
         pub batched: bool,
         pub draw_calls_unbatched: u32,
@@ -1970,11 +1999,31 @@ pub mod draw_batcher {
         camera: [f64; 3],
         opaque: Vec<Item<'a>>,
         translucent: Vec<Item<'a>>,
+        special_opaque: Vec<Item<'a>>,
+        special_translucent: Vec<Item<'a>>,
     }
 
     impl<'a> DrawBatcher<'a> {
         pub fn new(camera: [f64; 3]) -> Self {
-            Self { camera, opaque: Vec::new(), translucent: Vec::new() }
+            Self {
+                camera,
+                opaque: Vec::new(),
+                translucent: Vec::new(),
+                special_opaque: Vec::new(),
+                special_translucent: Vec::new(),
+            }
+        }
+
+        // v4: the special-block mesh of a section (own vertex layout, own batches).
+        pub fn add_special(&mut self, pos: [i32; 3], mesh: &'a MaterialMesh) {
+            let center = |a: usize| pos[a] as f64 * 16.0 + 8.0 - self.camera[a];
+            let dist2 = center(0) * center(0) + center(1) * center(1) + center(2) * center(2);
+            if !mesh.opaque.is_empty() {
+                self.special_opaque.push(Item { pos, dist2, mesh: &mesh.opaque });
+            }
+            if !mesh.translucent.is_empty() {
+                self.special_translucent.push(Item { pos, dist2, mesh: &mesh.translucent });
+            }
         }
 
         pub fn add(&mut self, pos: [i32; 3], mesh: &'a MaterialMesh) {
@@ -1991,15 +2040,24 @@ pub mod draw_batcher {
         pub fn build(mut self, batched: bool) -> BatchPlan {
             self.opaque.sort_by(|a, b| a.dist2.total_cmp(&b.dist2).then(a.pos.cmp(&b.pos)));
             self.translucent.sort_by(|a, b| b.dist2.total_cmp(&a.dist2).then(a.pos.cmp(&b.pos)));
+            self.special_opaque.sort_by(|a, b| a.dist2.total_cmp(&b.dist2).then(a.pos.cmp(&b.pos)));
+            self.special_translucent.sort_by(|a, b| b.dist2.total_cmp(&a.dist2).then(a.pos.cmp(&b.pos)));
             let opaque = assemble(self.camera, &self.opaque);
             let translucent = assemble(self.camera, &self.translucent);
-            let unbatched = (opaque.commands.len() + translucent.commands.len()) as u32;
-            let calls = if batched {
-                (!opaque.is_empty()) as u32 + (!translucent.is_empty()) as u32
-            } else {
-                unbatched
-            };
-            BatchPlan { opaque, translucent, batched, draw_calls_unbatched: unbatched, draw_calls: calls }
+            let special_opaque = assemble(self.camera, &self.special_opaque);
+            let special_translucent = assemble(self.camera, &self.special_translucent);
+            let all = [&opaque, &translucent, &special_opaque, &special_translucent];
+            let unbatched: u32 = all.iter().map(|b| b.commands.len() as u32).sum();
+            let calls: u32 = if batched { all.iter().map(|b| (!b.is_empty()) as u32).sum() } else { unbatched };
+            BatchPlan {
+                opaque,
+                translucent,
+                special_opaque,
+                special_translucent,
+                batched,
+                draw_calls_unbatched: unbatched,
+                draw_calls: calls,
+            }
         }
     }
 }
@@ -2015,10 +2073,12 @@ pub mod engine {
     use super::greedy_mesh::{self, GreedyMesh, MeshJob};
     use super::lod_mesher;
     use super::mesh_cache::{self, MeshCache};
-    use super::section::BlockProps;
+    use super::section::{BlockProps, Section};
+    use super::special_blocks::{self, SpecialRegistry};
     use super::stats;
     use super::vertex_pack::{self, PackedMesh};
     use rayon::prelude::*;
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
     // Sections kept in the mesh cache.
@@ -2054,6 +2114,35 @@ pub mod engine {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    // v4: finished special-block meshes per section position (one entry each, replaced on change).
+    struct SpecialEntry {
+        version: u64,
+        mode: u8,
+        mesh: Arc<MaterialMesh>,
+    }
+
+    const SPECIAL_CAPACITY: usize = 8192;
+
+    fn lock_special() -> MutexGuard<'static, HashMap<[i32; 3], SpecialEntry>> {
+        static CACHE: OnceLock<Mutex<HashMap<[i32; 3], SpecialEntry>>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    // The section and everything around it (fluid corner heights read the diagonal sections too).
+    fn forget_special_around(pos: [i32; 3]) {
+        let mut cache = lock_special();
+        if cache.is_empty() {
+            return;
+        }
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    cache.remove(&[pos[0] + dx, pos[1] + dy, pos[2] + dz]);
+                }
+            }
+        }
+    }
+
     pub fn cache_len() -> usize {
         lock_cache().len()
     }
@@ -2061,15 +2150,18 @@ pub mod engine {
     // Forget every cached mesh (resource pack reload, block property changes ...).
     pub fn clear_mesh_cache() {
         lock_cache().clear();
+        lock_special().clear();
     }
 
     // A section changed: rebuild it and its six neighbours. Returns how many meshes were dropped.
     pub fn invalidate_section(pos: [i32; 3]) -> usize {
+        forget_special_around(pos);
         lock_cache().invalidate_around(pos)
     }
 
     // A block was broken or placed at these world coordinates.
     pub fn on_block_changed(block: [i32; 3]) -> usize {
+        forget_special_around(block.map(|v| v >> 4));
         lock_cache().invalidate_block(block)
     }
 
@@ -2128,24 +2220,35 @@ pub mod engine {
         lod_mesher::level_for(distance, config::lod_distance() as u32)
     }
 
-    fn mesh_one(job: &MeshJob<'_>, props: &BlockProps, greedy: bool, cull: bool, smooth: bool, exec: Execution) -> Built {
+    fn mesh_one(
+        job: &MeshJob<'_>,
+        props: &BlockProps,
+        greedy: bool,
+        cull: bool,
+        smooth: bool,
+        exec: Execution,
+        special: Option<&SpecialRegistry>,
+    ) -> Built {
+        // v4: fluids and non-cubic blocks are air for the cube meshers (they get their own mesh).
+        let stripped = special.and_then(|registry| registry.strip(job.section));
+        let section: &Section = stripped.as_ref().unwrap_or(job.section);
         let mask = if cull {
-            face_cull::compute_mask(job.section, &job.neighbors, props, exec)
+            face_cull::compute_mask(section, &job.neighbors, props, exec)
         } else {
-            FaceMask::all_visible(job.section)
+            FaceMask::all_visible(section)
         };
         let lod = effective_lod(job);
         let mesh = if lod > 0 {
             // Far section: coarse grid, no AO. `source_faces` keeps the full-detail count for the HUD.
-            let mut coarse = lod_mesher::mesh_section(job.section, &job.neighbors, props, job.light, lod);
+            let mut coarse = lod_mesher::mesh_section(section, &job.neighbors, props, job.light, lod);
             coarse.source_faces = mask.visible_faces;
             coarse
         } else {
             let ao = smooth.then(|| greedy_mesh::AoContext { nb: job.neighbors, props });
             if greedy {
-                greedy_mesh::mesh_from_mask_ao(job.section, &mask, job.light, exec, ao)
+                greedy_mesh::mesh_from_mask_ao(section, &mask, job.light, exec, ao)
             } else {
-                GreedyMesh::from_faces_ao(&mask, job.section, job.light, ao)
+                GreedyMesh::from_faces_ao(&mask, section, job.light, ao)
             }
         };
         Built {
@@ -2162,6 +2265,16 @@ pub mod engine {
     //   Greedy meshing OFF: plain face culling (or vanilla when that is OFF too), one quad per face.
     //   Mesh caching ON   : unchanged sections come straight from the cache.
     pub fn build_meshes(jobs: &[MeshJob<'_>], props: &BlockProps) -> Vec<Arc<PackedMesh>> {
+        build_meshes_with(jobs, props, None)
+    }
+
+    // v4: like `build_meshes`; with a registry the special blocks are left out of the cube meshes
+    // (use `build_all` to get their meshes too).
+    pub fn build_meshes_with(
+        jobs: &[MeshJob<'_>],
+        props: &BlockProps,
+        special: Option<&SpecialRegistry>,
+    ) -> Vec<Arc<PackedMesh>> {
         let greedy = config::enabled(config::GREEDY_MESHING);
         let cull = config::enabled(config::FACE_CULLING);
         let parallel = config::enabled(config::PARALLEL);
@@ -2169,7 +2282,7 @@ pub mod engine {
         let smooth = config::enabled(config::SMOOTH_LIGHTING);
         // Cache key part: everything that changes the mesh of a section (the LOD level is per section).
         let mode_of = |job: &MeshJob<'_>| -> u8 {
-            (greedy as u8) | ((cull as u8) << 1) | ((smooth as u8) << 2) | (effective_lod(job) << 3)
+            (greedy as u8) | ((cull as u8) << 1) | ((smooth as u8) << 2) | (effective_lod(job) << 3) | ((special.is_some() as u8) << 5)
         };
 
         let mut out: Vec<Option<Arc<PackedMesh>>> = vec![None; jobs.len()];
@@ -2202,13 +2315,13 @@ pub mod engine {
             run(|| {
                 missing
                     .par_iter()
-                    .map(|&i| mesh_one(&jobs[i], props, greedy, cull, smooth, Execution::Sequential))
+                    .map(|&i| mesh_one(&jobs[i], props, greedy, cull, smooth, Execution::Sequential, special))
                     .collect()
             })
         } else {
             missing
                 .iter()
-                .map(|&i| mesh_one(&jobs[i], props, greedy, cull, smooth, Execution::Sequential))
+                .map(|&i| mesh_one(&jobs[i], props, greedy, cull, smooth, Execution::Sequential, special))
                 .collect()
         };
 
@@ -2238,6 +2351,105 @@ pub mod engine {
         out.into_iter().map(|m| m.unwrap_or_default()).collect()
     }
 
+    // v4: terrain mesh (special blocks removed) + the mesh of those special blocks, per section.
+    #[derive(Clone, Debug, Default)]
+    pub struct SectionMeshes {
+        pub terrain: Arc<PackedMesh>,
+        pub special: Arc<MaterialMesh>,
+    }
+
+    fn build_special(jobs: &[MeshJob<'_>], props: &BlockProps, registry: &SpecialRegistry) -> Vec<Arc<MaterialMesh>> {
+        let smooth = config::enabled(config::SMOOTH_LIGHTING);
+        let caching = config::enabled(config::MESH_CACHING);
+        let parallel = config::enabled(config::PARALLEL);
+        // Far sections keep only their fluids.
+        let mode_of = |job: &MeshJob<'_>| -> u8 { (smooth as u8) | (((effective_lod(job) > 0) as u8) << 1) };
+        let one = |job: &MeshJob<'_>| -> Arc<MaterialMesh> {
+            Arc::new(special_blocks::mesh_section(
+                job.section,
+                &job.neighbors,
+                props,
+                registry,
+                job.light,
+                smooth,
+                effective_lod(job) > 0,
+            ))
+        };
+        let mut out: Vec<Option<Arc<MaterialMesh>>> = vec![None; jobs.len()];
+        let mut versions = vec![0u64; jobs.len()];
+        let mut missing: Vec<usize> = Vec::new();
+        if caching {
+            let cache = lock_special();
+            for (i, job) in jobs.iter().enumerate() {
+                versions[i] = job.version.unwrap_or_else(|| mesh_cache::auto_version(job));
+                match cache.get(&job.pos) {
+                    Some(e) if e.version == versions[i] && e.mode == mode_of(job) => out[i] = Some(Arc::clone(&e.mesh)),
+                    _ => missing.push(i),
+                }
+            }
+        } else {
+            missing.extend(0..jobs.len());
+        }
+        let built: Vec<Arc<MaterialMesh>> = if parallel {
+            run(|| missing.par_iter().map(|&i| one(&jobs[i])).collect())
+        } else {
+            missing.iter().map(|&i| one(&jobs[i])).collect()
+        };
+        let mut quads = 0u64;
+        {
+            let mut cache = if caching { Some(lock_special()) } else { None };
+            for (&i, mesh) in missing.iter().zip(built) {
+                quads += (mesh.opaque.vertex_count() + mesh.translucent.vertex_count()) as u64 / 4;
+                if let Some(cache) = cache.as_mut() {
+                    if cache.len() >= SPECIAL_CAPACITY {
+                        cache.clear();
+                    }
+                    cache.insert(
+                        jobs[i].pos,
+                        SpecialEntry { version: versions[i], mode: mode_of(&jobs[i]), mesh: Arc::clone(&mesh) },
+                    );
+                }
+                out[i] = Some(mesh);
+            }
+        }
+        stats::record_special(quads);
+        out.into_iter().map(|m| m.unwrap_or_default()).collect()
+    }
+
+    // The v4 mesher entry point. With the Special block optimization ON (and special blocks registered)
+    // fluids / plants / stairs ... are meshed apart; OFF: they are meshed like any other block.
+    // `props` must have the special ids marked non-opaque (`SpecialRegistry::apply_to_props`).
+    pub fn build_all(jobs: &[MeshJob<'_>], props: &BlockProps, registry: &SpecialRegistry) -> Vec<SectionMeshes> {
+        if !config::enabled(config::SPECIAL_BLOCKS) || registry.is_empty() {
+            return build_meshes(jobs, props)
+                .into_iter()
+                .map(|terrain| SectionMeshes { terrain, special: Arc::default() })
+                .collect();
+        }
+        let terrain = build_meshes_with(jobs, props, Some(registry));
+        let special = build_special(jobs, props, registry);
+        terrain.into_iter().zip(special).map(|(terrain, special)| SectionMeshes { terrain, special }).collect()
+    }
+
+    // v4: `plan_draws` including the special-block batches (`BatchPlan::special_opaque / special_translucent`).
+    pub fn plan_draws_all(camera: [f64; 3], meshes: &[([i32; 3], SectionMeshes)], props: &BlockProps) -> BatchPlan {
+        let batched = config::enabled(config::DRAW_BATCHING);
+        let split = |(_, m): &([i32; 3], SectionMeshes)| draw_batcher::split_material(&m.terrain, props);
+        let parts: Vec<MaterialMesh> = if config::enabled(config::PARALLEL) {
+            run(|| meshes.par_iter().map(split).collect())
+        } else {
+            meshes.iter().map(split).collect()
+        };
+        let mut batcher = DrawBatcher::new(camera);
+        for ((pos, m), part) in meshes.iter().zip(&parts) {
+            batcher.add(*pos, part);
+            batcher.add_special(*pos, &m.special);
+        }
+        let plan = batcher.build(batched);
+        stats::record_draws(plan.draw_calls_unbatched as u64, plan.draw_calls as u64);
+        plan
+    }
+
     // v3: one frame's draw plan. Splits every mesh by material (do it once per upload in real code),
     // sorts opaque front-to-back / translucent back-to-front and builds the indirect draw buffers.
     // With the Draw batching option OFF the plan holds the same commands but `draw_calls` counts one
@@ -2258,6 +2470,1317 @@ pub mod engine {
         stats::record_draws(plan.draw_calls_unbatched as u64, plan.draw_calls as u64);
         plan
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// v4: fluids and non-cubic blocks (water / lava levels, cross plants, slabs, stairs, fences)
+// ---------------------------------------------------------------------------------------------
+// These blocks never enter the cube meshers: `SpecialRegistry::strip` turns them into air for
+// face culling / greedy meshing / LOD, so they are neither merged into big quads nor hide the faces of
+// the solid blocks behind them. They get their own small mesh with fractional (1/16 block) positions
+// and the same smooth light as the terrain.
+pub mod special_blocks {
+    use super::draw_batcher::MaterialMesh;
+    use super::greedy_mesh::{light_at, valid_light};
+    use super::section::{BlockId, BlockProps, Face, Neighbors, Section, AIR, SIZE};
+    use super::vertex_pack::{Indices, PackedMesh};
+
+    pub const FAMILY_WATER: u8 = 0;
+    pub const FAMILY_LAVA: u8 = 1;
+    // Bytes per special vertex (one u64, like the terrain vertex).
+    pub const STRIDE_BYTES: usize = 8;
+    // `face` value of vertices that belong to no cube side (cross models).
+    pub const NO_FACE: u8 = 6;
+
+    // u64 layout of a special vertex (lo = bits 0..32, hi = bits 32..64 in the shader):
+    //   0..9 x   9..18 y   18..27 z     section-local position in 1/16 block, 0..=256
+    //   27..30 face (0..5 = Face, 6 = none)   30..35 u   35..40 v   (texture, 0..=16)
+    //   40..48 light (sky << 4 | block, smoothed per vertex)   48..64 block id
+    pub const WGSL_UNPACK: &str = "struct SpecialVertex { pos: vec3<f32>, face: u32, uv: vec2<f32>, light: u32, block: u32 };\n\
+fn unpack_special(lo: u32, hi: u32) -> SpecialVertex {\n\
+    var v: SpecialVertex;\n\
+    v.pos = vec3<f32>(f32(lo & 511u), f32((lo >> 9u) & 511u), f32((lo >> 18u) & 511u)) / 16.0;\n\
+    v.face = (lo >> 27u) & 7u;\n\
+    v.uv = vec2<f32>(f32(((lo >> 30u) & 3u) | ((hi & 7u) << 2u)), f32((hi >> 3u) & 31u));\n\
+    v.light = (hi >> 8u) & 255u;\n\
+    v.block = (hi >> 16u) & 65535u;\n\
+    return v;\n\
+}\n";
+
+    // What a registered block id looks like.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Shape {
+        // level 0 = source, 1..=7 flowing (lower and lower), 8 = falling (full height).
+        Fluid { family: u8, level: u8 },
+        // Two crossed diagonal quads (grass, flowers, saplings, sugar cane).
+        Cross,
+        Slab { top: bool },
+        // `facing` is the side of the tall back half.
+        Stairs { facing: Face, top: bool },
+        // Post plus arms towards neighbouring fences and solid blocks.
+        Fence,
+    }
+
+    impl Shape {
+        pub fn is_fluid(self) -> bool {
+            matches!(self, Shape::Fluid { .. })
+        }
+
+        // Water-like fluids blend; everything else is drawn in the opaque (alpha tested) batch.
+        pub fn translucent(self) -> bool {
+            match self {
+                Shape::Fluid { family, .. } => family != FAMILY_LAVA,
+                _ => false,
+            }
+        }
+    }
+
+    // Vanilla weighting: nearly full blocks count ten times, so a source next to air stays high.
+    fn weigh(sum: &mut i32, weight: &mut i32, height: i32) {
+        if height >= 13 {
+            *sum += height * 10;
+            *weight += 10;
+        } else {
+            *sum += height;
+            *weight += 1;
+        }
+    }
+
+    // Height of a fluid block's own surface in 1/16 block (source = 14, falling = 16).
+    pub fn fluid_height16(level: u8) -> i32 {
+        if level >= 8 { 16 } else { ((8 - level as i32) * 16 + 4) / 9 }
+    }
+
+    // Block ids that need their own mesh. slots[id] = 0 (plain cube) or shape index + 1.
+    #[derive(Clone)]
+    pub struct SpecialRegistry {
+        slots: Box<[u16]>,
+        shapes: Vec<Shape>,
+        ids: Vec<BlockId>,
+    }
+
+    impl Default for SpecialRegistry {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl SpecialRegistry {
+        pub fn new() -> Self {
+            Self { slots: vec![0; 65536].into_boxed_slice(), shapes: Vec::new(), ids: Vec::new() }
+        }
+
+        pub fn register(&mut self, id: BlockId, shape: Shape) {
+            if id == AIR {
+                return;
+            }
+            let slot = match self.shapes.iter().position(|s| *s == shape) {
+                Some(i) => i,
+                None => {
+                    self.shapes.push(shape);
+                    self.shapes.len() - 1
+                }
+            };
+            if self.slots[id as usize] == 0 {
+                self.ids.push(id);
+            }
+            self.slots[id as usize] = slot as u16 + 1;
+        }
+
+        pub fn unregister(&mut self, id: BlockId) {
+            if self.slots[id as usize] != 0 {
+                self.slots[id as usize] = 0;
+                self.ids.retain(|&i| i != id);
+            }
+        }
+
+        #[inline(always)]
+        pub fn get(&self, id: BlockId) -> Option<Shape> {
+            match self.slots[id as usize] {
+                0 => None,
+                slot => self.shapes.get(slot as usize - 1).copied(),
+            }
+        }
+
+        #[inline(always)]
+        pub fn is_special(&self, id: BlockId) -> bool {
+            self.slots[id as usize] != 0
+        }
+
+        pub fn len(&self) -> usize {
+            self.ids.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.ids.is_empty()
+        }
+
+        pub fn ids(&self) -> &[BlockId] {
+            &self.ids
+        }
+
+        // Special blocks never hide a neighbour's face and never merge with their own kind.
+        pub fn apply_to_props(&self, props: &mut BlockProps) {
+            for &id in &self.ids {
+                props.set_opaque(id, false);
+                props.set_cull_same(id, false);
+            }
+        }
+
+        pub fn contains_special(&self, section: &Section) -> bool {
+            !self.is_empty() && section.blocks().iter().any(|&b| self.is_special(b))
+        }
+
+        // The section as the cube meshers must see it: special blocks are air. None = nothing to strip.
+        pub fn strip(&self, section: &Section) -> Option<Section> {
+            if !self.contains_special(section) {
+                return None;
+            }
+            let blocks: Vec<BlockId> =
+                section.blocks().iter().map(|&b| if self.is_special(b) { AIR } else { b }).collect();
+            Section::from_blocks(blocks)
+        }
+    }
+
+    // Shape of a block from its registry name and state properties (as in the block's JSON).
+    pub fn classify(name: &str, state: &[(&str, &str)]) -> Option<Shape> {
+        let name = name.strip_prefix("minecraft:").unwrap_or(name);
+        let prop = |key: &str| state.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+        let horizontal = |value: Option<&str>| match value {
+            Some("north") => Some(Face::NegZ),
+            Some("south") => Some(Face::PosZ),
+            Some("west") => Some(Face::NegX),
+            Some("east") => Some(Face::PosX),
+            _ => None,
+        };
+        if name == "water" || name == "lava" {
+            let raw: u8 = prop("level").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let level = if raw == 0 { 0 } else if raw < 8 { raw } else { 8 };
+            let family = if name == "water" { FAMILY_WATER } else { FAMILY_LAVA };
+            return Some(Shape::Fluid { family, level });
+        }
+        if name.ends_with("_stairs") {
+            return Some(Shape::Stairs { facing: horizontal(prop("facing"))?, top: prop("half") == Some("top") });
+        }
+        if name.ends_with("_slab") {
+            return match prop("type") {
+                Some("top") => Some(Shape::Slab { top: true }),
+                Some("double") => None,
+                _ => Some(Shape::Slab { top: false }),
+            };
+        }
+        if name.ends_with("_fence") {
+            return Some(Shape::Fence);
+        }
+        const PLANTS: [&str; 20] = [
+            "short_grass", "grass", "tall_grass", "fern", "large_fern", "dead_bush", "dandelion", "poppy",
+            "blue_orchid", "allium", "azure_bluet", "oxeye_daisy", "cornflower", "lily_of_the_valley",
+            "wither_rose", "sugar_cane", "torchflower", "pink_petals", "sunflower", "lilac",
+        ];
+        if PLANTS.contains(&name) || name.ends_with("_sapling") || name.ends_with("_tulip") {
+            return Some(Shape::Cross);
+        }
+        None
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Vertex {
+        // Section-local, 1/16 block, 0..=256.
+        pub pos: [u16; 3],
+        pub face: u8,
+        pub uv: [u8; 2],
+        pub light: u8,
+        pub block: u16,
+    }
+
+    const fn put(value: u64, bits: u32, shift: u32) -> u64 {
+        (value & ((1u64 << bits) - 1)) << shift
+    }
+
+    const fn take(packed: u64, bits: u32, shift: u32) -> u64 {
+        (packed >> shift) & ((1u64 << bits) - 1)
+    }
+
+    pub const fn pack(v: Vertex) -> u64 {
+        put(v.pos[0] as u64, 9, 0)
+            | put(v.pos[1] as u64, 9, 9)
+            | put(v.pos[2] as u64, 9, 18)
+            | put(v.face as u64, 3, 27)
+            | put(v.uv[0] as u64, 5, 30)
+            | put(v.uv[1] as u64, 5, 35)
+            | put(v.light as u64, 8, 40)
+            | put(v.block as u64, 16, 48)
+    }
+
+    pub const fn unpack(bits: u64) -> Vertex {
+        Vertex {
+            pos: [take(bits, 9, 0) as u16, take(bits, 9, 9) as u16, take(bits, 9, 18) as u16],
+            face: take(bits, 3, 27) as u8,
+            uv: [take(bits, 5, 30) as u8, take(bits, 5, 35) as u8],
+            light: take(bits, 8, 40) as u8,
+            block: take(bits, 16, 48) as u16,
+        }
+    }
+
+    #[derive(Default)]
+    struct Builder {
+        vertices: Vec<u64>,
+        indices: Vec<u32>,
+    }
+
+    fn luminance(light: u8) -> u16 {
+        (light >> 4) as u16 + (light & 15) as u16
+    }
+
+    impl Builder {
+        // Corners counter-clockwise seen from outside; the diagonal follows the light (no smooth-light artefacts).
+        fn quad(&mut self, v: [Vertex; 4]) {
+            let base = self.vertices.len() as u32;
+            self.vertices.extend(v.iter().map(|&x| pack(x)));
+            let flip = luminance(v[0].light) + luminance(v[2].light) < luminance(v[1].light) + luminance(v[3].light);
+            let order: [u32; 6] = if flip { [1, 2, 3, 1, 3, 0] } else { [0, 1, 2, 0, 2, 3] };
+            self.indices.extend(order.iter().map(|i| base + i));
+        }
+
+        fn finish(self) -> PackedMesh {
+            let indices = if self.vertices.len() <= 65536 {
+                Indices::U16(self.indices.iter().map(|&i| i as u16).collect())
+            } else {
+                Indices::U32(self.indices)
+            };
+            PackedMesh { vertices: self.vertices, indices }
+        }
+    }
+
+    fn box_uv(face: Face, p: [i32; 3], cell: [i32; 3]) -> [i32; 2] {
+        let r = [p[0] - cell[0] * 16, p[1] - cell[1] * 16, p[2] - cell[2] * 16];
+        match face {
+            Face::NegX | Face::PosX => [r[2], r[1]],
+            Face::NegY | Face::PosY => [r[0], r[2]],
+            Face::NegZ | Face::PosZ => [r[0], r[1]],
+        }
+    }
+
+    fn axis_face(axis: usize, positive: bool) -> Face {
+        match (axis, positive) {
+            (0, true) => Face::PosX,
+            (0, false) => Face::NegX,
+            (_, true) => Face::PosZ,
+            (_, false) => Face::NegZ,
+        }
+    }
+
+    fn only(face: Face) -> [bool; 6] {
+        let mut skip = [false; 6];
+        skip[face as usize] = true;
+        skip
+    }
+
+    struct Ctx<'a> {
+        section: &'a Section,
+        nb: &'a Neighbors<'a>,
+        props: &'a BlockProps,
+        reg: &'a SpecialRegistry,
+        light: Option<&'a [u8]>,
+        smooth: bool,
+    }
+
+    impl Ctx<'_> {
+        // The block at section-local `p` (one block outside on one axis is read from the neighbour section).
+        fn block_at(&self, p: [i32; 3]) -> Option<BlockId> {
+            let size = SIZE as i32;
+            let outside = p.iter().filter(|&&v| !(0..size).contains(&v)).count();
+            match outside {
+                0 => Some(self.section.get(p[0] as usize, p[1] as usize, p[2] as usize)),
+                1 => {
+                    let face = if p[0] < 0 {
+                        Face::NegX
+                    } else if p[0] >= size {
+                        Face::PosX
+                    } else if p[1] < 0 {
+                        Face::NegY
+                    } else if p[1] >= size {
+                        Face::PosY
+                    } else if p[2] < 0 {
+                        Face::NegZ
+                    } else {
+                        Face::PosZ
+                    };
+                    let q = p.map(|v| v.rem_euclid(size) as usize);
+                    self.nb.get(face).map(|other| other.get(q[0], q[1], q[2]))
+                }
+                _ => None,
+            }
+        }
+
+        fn opaque_at(&self, p: [i32; 3]) -> bool {
+            self.block_at(p).is_some_and(|b| self.props.is_opaque(b))
+        }
+
+        fn fluid_of(&self, id: BlockId) -> Option<(u8, u8)> {
+            match self.reg.get(id) {
+                Some(Shape::Fluid { family, level }) => Some((family, level)),
+                _ => None,
+            }
+        }
+
+        fn same_fluid(&self, p: [i32; 3], family: u8) -> bool {
+            self.block_at(p).and_then(|b| self.fluid_of(b)).is_some_and(|(f, _)| f == family)
+        }
+
+        // Light at a vertex (1/16 block coordinates): the average of the open cells around it.
+        fn vertex_light(&self, cell: [i32; 3], pos: [i32; 3]) -> u8 {
+            let Some(l) = self.light else {
+                return 0;
+            };
+            let own = light_at(l, cell).unwrap_or(0xF0);
+            if !self.smooth {
+                return own;
+            }
+            let cand = |a: usize| -> [i32; 2] {
+                let c = pos[a] / 16;
+                if pos[a] % 16 == 0 { [c - 1, c] } else { [c, c] }
+            };
+            let (cx, cy, cz) = (cand(0), cand(1), cand(2));
+            let (mut sky, mut blk, mut n) = (0u32, 0u32, 0u32);
+            for &x in &cx {
+                for &y in &cy {
+                    for &z in &cz {
+                        let Some(v) = light_at(l, [x, y, z]) else {
+                            continue;
+                        };
+                        if self.props.is_opaque(self.section.get(x as usize, y as usize, z as usize)) {
+                            continue;
+                        }
+                        sky += (v >> 4) as u32;
+                        blk += (v & 15) as u32;
+                        n += 1;
+                    }
+                }
+            }
+            if n == 0 {
+                own
+            } else {
+                ((((sky + n / 2) / n) as u8) << 4) | (((blk + n / 2) / n) as u8)
+            }
+        }
+
+        fn vertex(&self, cell: [i32; 3], pos: [i32; 3], face: u8, uv: [i32; 2], block: BlockId) -> Vertex {
+            Vertex {
+                pos: pos.map(|v| v.clamp(0, 256) as u16),
+                face,
+                uv: uv.map(|v| v.clamp(0, 16) as u8),
+                light: self.vertex_light(cell, pos),
+                block,
+            }
+        }
+
+        fn face_quad(&self, out: &mut Builder, cell: [i32; 3], face: Face, pts: [[i32; 3]; 4], block: BlockId) {
+            out.quad(pts.map(|p| self.vertex(cell, p, face as u8, box_uv(face, p, cell), block)));
+        }
+
+        // Axis-aligned box inside the cell (min / max in 1/16 block). Faces on the cell border next to an
+        // opaque block are left out, `skip` removes faces that touch another part of the same block.
+        fn emit_box(&self, out: &mut Builder, cell: [i32; 3], block: BlockId, min: [i32; 3], max: [i32; 3], skip: [bool; 6]) {
+            let o = [cell[0] * 16, cell[1] * 16, cell[2] * 16];
+            let (x0, y0, z0) = (o[0] + min[0], o[1] + min[1], o[2] + min[2]);
+            let (x1, y1, z1) = (o[0] + max[0], o[1] + max[1], o[2] + max[2]);
+            for face in Face::ALL {
+                if skip[face as usize] {
+                    continue;
+                }
+                let on_border = match face {
+                    Face::NegX => min[0] == 0,
+                    Face::PosX => max[0] == 16,
+                    Face::NegY => min[1] == 0,
+                    Face::PosY => max[1] == 16,
+                    Face::NegZ => min[2] == 0,
+                    Face::PosZ => max[2] == 16,
+                };
+                let [dx, dy, dz] = face.offset();
+                if on_border && self.opaque_at([cell[0] + dx, cell[1] + dy, cell[2] + dz]) {
+                    continue;
+                }
+                let pts = match face {
+                    Face::PosX => [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]],
+                    Face::NegX => [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]],
+                    Face::PosY => [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]],
+                    Face::NegY => [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]],
+                    Face::PosZ => [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]],
+                    Face::NegZ => [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]],
+                };
+                self.face_quad(out, cell, face, pts, block);
+            }
+        }
+
+        fn shape(&self, out: &mut Builder, cell: [i32; 3], id: BlockId, shape: Shape) {
+            match shape {
+                Shape::Fluid { family, level } => self.fluid(out, cell, id, family, level),
+                Shape::Cross => self.cross(out, cell, id),
+                Shape::Slab { top } => {
+                    let (a, b) = if top { (8, 16) } else { (0, 8) };
+                    self.emit_box(out, cell, id, [0, a, 0], [16, b, 16], [false; 6]);
+                }
+                Shape::Stairs { facing, top } => self.stairs(out, cell, id, facing, top),
+                Shape::Fence => self.fence(out, cell, id),
+            }
+        }
+
+        // Surface height at one top corner: the average of the (up to) four cells around it, like vanilla.
+        // A fluid of the same family above any of them makes the corner full height.
+        fn corner_height(&self, cell: [i32; 3], sx: i32, sz: i32, family: u8, own: i32) -> i32 {
+            let (mut sum, mut weight) = (0i32, 0i32);
+            for (dx, dz) in [(0, 0), (sx, 0), (0, sz), (sx, sz)] {
+                let p = [cell[0] + dx, cell[1], cell[2] + dz];
+                if self.same_fluid([p[0], p[1] + 1, p[2]], family) {
+                    return 16;
+                }
+                match self.block_at(p) {
+                    Some(b) => match self.fluid_of(b) {
+                        Some((f, level)) if f == family => weigh(&mut sum, &mut weight, fluid_height16(level)),
+                        _ if self.props.is_opaque(b) => {}
+                        _ => weight += 1,
+                    },
+                    None => weigh(&mut sum, &mut weight, own),
+                }
+            }
+            if weight == 0 { own } else { (sum + weight / 2) / weight }
+        }
+
+        fn fluid(&self, out: &mut Builder, cell: [i32; 3], id: BlockId, family: u8, level: u8) {
+            let (x0, y0, z0) = (cell[0] * 16, cell[1] * 16, cell[2] * 16);
+            let (x1, z1) = (x0 + 16, z0 + 16);
+            let above = [cell[0], cell[1] + 1, cell[2]];
+            let below = [cell[0], cell[1] - 1, cell[2]];
+            let covered = self.same_fluid(above, family);
+            let own = fluid_height16(level);
+            let h = |sx: i32, sz: i32| -> i32 { if covered { 16 } else { self.corner_height(cell, sx, sz, family, own) } };
+            let (h00, h01, h10, h11) = (h(-1, -1), h(-1, 1), h(1, -1), h(1, 1));
+            if !covered && !self.opaque_at(above) {
+                let pts = [[x0, y0 + h00, z0], [x0, y0 + h01, z1], [x1, y0 + h11, z1], [x1, y0 + h10, z0]];
+                self.face_quad(out, cell, Face::PosY, pts, id);
+            }
+            if !self.same_fluid(below, family) && !self.opaque_at(below) {
+                let pts = [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]];
+                self.face_quad(out, cell, Face::NegY, pts, id);
+            }
+            for face in [Face::NegX, Face::PosX, Face::NegZ, Face::PosZ] {
+                let [dx, _, dz] = face.offset();
+                let n = [cell[0] + dx, cell[1], cell[2] + dz];
+                if self.same_fluid(n, family) || self.opaque_at(n) {
+                    continue;
+                }
+                let pts = match face {
+                    Face::PosX => [[x1, y0, z0], [x1, y0 + h10, z0], [x1, y0 + h11, z1], [x1, y0, z1]],
+                    Face::NegX => [[x0, y0, z0], [x0, y0, z1], [x0, y0 + h01, z1], [x0, y0 + h00, z0]],
+                    Face::PosZ => [[x0, y0, z1], [x1, y0, z1], [x1, y0 + h11, z1], [x0, y0 + h01, z1]],
+                    _ => [[x1, y0, z0], [x0, y0, z0], [x0, y0 + h00, z0], [x1, y0 + h10, z0]],
+                };
+                self.face_quad(out, cell, face, pts, id);
+            }
+        }
+
+        // Two diagonal planes, each emitted for both sides (no dependence on the cull mode).
+        fn cross(&self, out: &mut Builder, cell: [i32; 3], id: BlockId) {
+            let (x, y, z) = (cell[0] * 16, cell[1] * 16, cell[2] * 16);
+            let (a, b) = (1, 15);
+            let planes = [
+                [[x + a, y, z + a], [x + b, y, z + b], [x + b, y + 16, z + b], [x + a, y + 16, z + a]],
+                [[x + b, y, z + a], [x + a, y, z + b], [x + a, y + 16, z + b], [x + b, y + 16, z + a]],
+            ];
+            let uvs = [[0, 0], [16, 0], [16, 16], [0, 16]];
+            for pts in planes {
+                let front: [Vertex; 4] = std::array::from_fn(|i| self.vertex(cell, pts[i], NO_FACE, uvs[i], id));
+                out.quad(front);
+                out.quad([front[3], front[2], front[1], front[0]]);
+            }
+        }
+
+        // Three boxes that do not overlap: front step, back step and the tall back half.
+        fn stairs(&self, out: &mut Builder, cell: [i32; 3], id: BlockId, facing: Face, top: bool) {
+            let (axis, positive) = match facing {
+                Face::PosX => (0, true),
+                Face::NegX => (0, false),
+                Face::PosZ => (2, true),
+                Face::NegZ => (2, false),
+                _ => (0, true),
+            };
+            let (back, front) = if positive { ([8, 16], [0, 8]) } else { ([0, 8], [8, 16]) };
+            let (low, high) = if top { ([8, 16], [0, 8]) } else { ([0, 8], [8, 16]) };
+            let part = |range: [i32; 2], y: [i32; 2]| -> ([i32; 3], [i32; 3]) {
+                let (mut min, mut max) = ([0, y[0], 0], [16, y[1], 16]);
+                min[axis] = range[0];
+                max[axis] = range[1];
+                (min, max)
+            };
+            let toward_back = axis_face(axis, positive);
+            let toward_front = axis_face(axis, !positive);
+            // The faces of the low / high halves that touch each other.
+            let (low_contact, high_contact) = if top { (Face::NegY, Face::PosY) } else { (Face::PosY, Face::NegY) };
+            let (min, max) = part(front, low);
+            self.emit_box(out, cell, id, min, max, only(toward_back));
+            let (min, max) = part(back, low);
+            let mut skip = only(toward_front);
+            skip[low_contact as usize] = true;
+            self.emit_box(out, cell, id, min, max, skip);
+            let (min, max) = part(back, high);
+            self.emit_box(out, cell, id, min, max, only(high_contact));
+        }
+
+        fn fence(&self, out: &mut Builder, cell: [i32; 3], id: BlockId) {
+            self.emit_box(out, cell, id, [6, 0, 6], [10, 16, 10], [false; 6]);
+            for face in [Face::NegX, Face::PosX, Face::NegZ, Face::PosZ] {
+                let [dx, _, dz] = face.offset();
+                let n = [cell[0] + dx, cell[1], cell[2] + dz];
+                let connects = self
+                    .block_at(n)
+                    .is_some_and(|b| self.props.is_opaque(b) || matches!(self.reg.get(b), Some(Shape::Fence)));
+                if !connects {
+                    continue;
+                }
+                let axis = if dx != 0 { 0 } else { 2 };
+                let mut skip = only(face);
+                skip[(face as usize) ^ 1] = true;
+                for (bottom, topy) in [(6, 9), (12, 15)] {
+                    let (mut min, mut max) = ([7, bottom, 7], [9, topy, 9]);
+                    if dx + dz > 0 {
+                        min[axis] = 10;
+                        max[axis] = 16;
+                    } else {
+                        min[axis] = 0;
+                        max[axis] = 6;
+                    }
+                    self.emit_box(out, cell, id, min, max, skip);
+                }
+            }
+        }
+    }
+
+    // Meshes the fluids and non-cubic blocks of one section: opaque (alpha tested) and translucent parts.
+    // `section` must be the ORIGINAL section (special blocks included); `fluids_only` is for far LOD levels.
+    pub fn mesh_section(
+        section: &Section,
+        nb: &Neighbors<'_>,
+        props: &BlockProps,
+        reg: &SpecialRegistry,
+        light: Option<&[u8]>,
+        smooth: bool,
+        fluids_only: bool,
+    ) -> MaterialMesh {
+        if !reg.contains_special(section) {
+            return MaterialMesh::default();
+        }
+        let ctx = Ctx { section, nb, props, reg, light: valid_light(light), smooth };
+        let (mut opaque, mut translucent) = (Builder::default(), Builder::default());
+        for y in 0..SIZE {
+            for z in 0..SIZE {
+                for x in 0..SIZE {
+                    let id = section.get(x, y, z);
+                    let Some(shape) = reg.get(id) else {
+                        continue;
+                    };
+                    if fluids_only && !shape.is_fluid() {
+                        continue;
+                    }
+                    let out = if shape.translucent() { &mut translucent } else { &mut opaque };
+                    ctx.shape(out, [x as i32, y as i32, z as i32], id, shape);
+                }
+            }
+        }
+        MaterialMesh { opaque: opaque.finish(), translucent: translucent.finish() }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// v4: GPU arena (sub-allocation inside a few big vertex / index buffers)
+// ---------------------------------------------------------------------------------------------
+// Instead of creating and destroying one wgpu::Buffer per section mesh, meshes are carved out of big
+// pages (default 64 MiB vertex / 32 MiB index). The arena is a pure allocator: it never touches wgpu.
+// It hands out (page, offset) pairs and queues the bytes to upload; `flush` replays that on any
+// `GpuBackend` (the render hook implements it with `device.create_buffer` + `queue.write_buffer`).
+// Freed ranges are only reused after FRAMES_IN_FLIGHT frames (ring behaviour): the GPU may still read them.
+pub mod gpu_arena {
+    use super::draw_batcher::DrawIndexedIndirect;
+    use super::vertex_pack::{Indices, PackedMesh, STRIDE_BYTES};
+    use std::collections::VecDeque;
+
+    pub const VERTEX_PAGE_BYTES: u64 = 64 << 20;
+    pub const INDEX_PAGE_BYTES: u64 = 32 << 20;
+    pub const MAX_PAGES: usize = 16;
+    pub const FRAMES_IN_FLIGHT: u64 = 3;
+    // Offsets and sizes are multiples of this (wgpu COPY_BUFFER_ALIGNMENT is 4; vertices are 8 bytes).
+    pub const ALIGN: u64 = 8;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum BufferKind {
+        Vertex,
+        Index,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Allocation {
+        pub page: u32,
+        pub offset: u64,
+        pub size: u64,
+    }
+
+    const fn align_up(value: u64) -> u64 {
+        (value + ALIGN - 1) / ALIGN * ALIGN
+    }
+
+    struct Page {
+        capacity: u64,
+        // Free ranges (offset, size) sorted by offset, never touching each other.
+        free: Vec<(u64, u64)>,
+        used: u64,
+    }
+
+    impl Page {
+        fn new(capacity: u64) -> Self {
+            Self { capacity, free: vec![(0, capacity)], used: 0 }
+        }
+
+        fn alloc(&mut self, size: u64) -> Option<u64> {
+            let i = self.free.iter().position(|&(_, len)| len >= size)?;
+            let (offset, len) = self.free[i];
+            if len == size {
+                self.free.remove(i);
+            } else {
+                self.free[i] = (offset + size, len - size);
+            }
+            self.used += size;
+            Some(offset)
+        }
+
+        fn release(&mut self, offset: u64, size: u64) {
+            self.used = self.used.saturating_sub(size);
+            let at = self.free.partition_point(|&(o, _)| o < offset);
+            self.free.insert(at, (offset, size));
+            // Merge with the next, then with the previous range.
+            if at + 1 < self.free.len() && self.free[at].0 + self.free[at].1 == self.free[at + 1].0 {
+                self.free[at].1 += self.free[at + 1].1;
+                self.free.remove(at + 1);
+            }
+            if at > 0 && self.free[at - 1].0 + self.free[at - 1].1 == self.free[at].0 {
+                self.free[at - 1].1 += self.free[at].1;
+                self.free.remove(at);
+            }
+        }
+    }
+
+    struct Pool {
+        kind: BufferKind,
+        page_bytes: u64,
+        pages: Vec<Page>,
+    }
+
+    impl Pool {
+        fn new(kind: BufferKind, page_bytes: u64) -> Self {
+            Self { kind, page_bytes, pages: Vec::new() }
+        }
+
+        // Returns the allocation and, when a new page had to be made, its request.
+        fn alloc(&mut self, size: u64) -> Option<(Allocation, Option<PageRequest>)> {
+            for (i, page) in self.pages.iter_mut().enumerate() {
+                if let Some(offset) = page.alloc(size) {
+                    return Some((Allocation { page: i as u32, offset, size }, None));
+                }
+            }
+            if self.pages.len() >= MAX_PAGES {
+                return None;
+            }
+            // A mesh bigger than a page gets a page of its own.
+            let capacity = self.page_bytes.max(size);
+            let mut page = Page::new(capacity);
+            let offset = page.alloc(size)?;
+            self.pages.push(page);
+            let index = (self.pages.len() - 1) as u32;
+            Some((
+                Allocation { page: index, offset, size },
+                Some(PageRequest { kind: self.kind, page: index, size: capacity }),
+            ))
+        }
+
+        fn release(&mut self, a: Allocation) {
+            if let Some(page) = self.pages.get_mut(a.page as usize) {
+                page.release(a.offset, a.size);
+            }
+        }
+
+        fn used(&self) -> u64 {
+            self.pages.iter().map(|p| p.used).sum()
+        }
+
+        fn capacity(&self) -> u64 {
+            self.pages.iter().map(|p| p.capacity).sum()
+        }
+    }
+
+    // A GPU buffer the backend must create.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PageRequest {
+        pub kind: BufferKind,
+        pub page: u32,
+        pub size: u64,
+    }
+
+    // Bytes for `queue.write_buffer(&page_buffer, offset, &data)`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Upload {
+        pub kind: BufferKind,
+        pub page: u32,
+        pub offset: u64,
+        pub data: Vec<u8>,
+    }
+
+    // Implemented by the render hook on top of wgpu.
+    pub trait GpuBackend {
+        fn create_page(&mut self, kind: BufferKind, page: u32, size: u64);
+        fn write(&mut self, kind: BufferKind, page: u32, offset: u64, data: &[u8]);
+    }
+
+    // Where one section's mesh lives.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct MeshAlloc {
+        pub vertices: Allocation,
+        pub indices: Allocation,
+        pub vertex_count: u32,
+        pub index_count: u32,
+        pub u16_indices: bool,
+    }
+
+    impl MeshAlloc {
+        // base_vertex for the draw: vertices of the page start at `vertices.offset / 8`.
+        pub fn base_vertex(&self) -> i32 {
+            (self.vertices.offset / STRIDE_BYTES as u64) as i32
+        }
+
+        pub fn first_index(&self) -> u32 {
+            let stride = if self.u16_indices { 2 } else { 4 };
+            (self.indices.offset / stride) as u32
+        }
+    }
+
+    pub struct Arena {
+        vertex: Pool,
+        index: Pool,
+        frame: u64,
+        pending_free: VecDeque<(u64, MeshAlloc)>,
+        requests: Vec<PageRequest>,
+        uploads: Vec<Upload>,
+    }
+
+    impl Default for Arena {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl Arena {
+        pub fn new() -> Self {
+            Self::with_page_sizes(VERTEX_PAGE_BYTES, INDEX_PAGE_BYTES)
+        }
+
+        pub fn with_page_sizes(vertex_page: u64, index_page: u64) -> Self {
+            Self {
+                vertex: Pool::new(BufferKind::Vertex, align_up(vertex_page)),
+                index: Pool::new(BufferKind::Index, align_up(index_page)),
+                frame: 0,
+                pending_free: VecDeque::new(),
+                requests: Vec::new(),
+                uploads: Vec::new(),
+            }
+        }
+
+        // Start of a frame: ranges freed FRAMES_IN_FLIGHT frames ago become reusable.
+        pub fn begin_frame(&mut self, frame: u64) {
+            self.frame = frame;
+            while let Some(&(freed, alloc)) = self.pending_free.front() {
+                if freed + FRAMES_IN_FLIGHT > frame {
+                    break;
+                }
+                self.pending_free.pop_front();
+                self.vertex.release(alloc.vertices);
+                self.index.release(alloc.indices);
+            }
+        }
+
+        // Places a mesh in the arena and queues its upload. None: empty mesh or the arena is full
+        // (the caller then keeps the vanilla path for that section).
+        pub fn alloc_mesh(&mut self, mesh: &PackedMesh) -> Option<MeshAlloc> {
+            if mesh.is_empty() || mesh.indices.is_empty() {
+                return None;
+            }
+            let vertex_data = mesh.vertex_bytes();
+            let index_data = mesh.index_bytes();
+            let vertex_size = align_up(vertex_data.len() as u64);
+            let index_size = align_up(index_data.len() as u64);
+            let (vertices, vertex_request) = self.vertex.alloc(vertex_size)?;
+            let Some((indices, index_request)) = self.index.alloc(index_size) else {
+                self.vertex.release(vertices);
+                return None;
+            };
+            self.requests.extend(vertex_request);
+            self.requests.extend(index_request);
+            self.uploads.push(Upload { kind: BufferKind::Vertex, page: vertices.page, offset: vertices.offset, data: pad(vertex_data) });
+            self.uploads.push(Upload { kind: BufferKind::Index, page: indices.page, offset: indices.offset, data: pad(index_data) });
+            Some(MeshAlloc {
+                vertices,
+                indices,
+                vertex_count: mesh.vertex_count(),
+                index_count: mesh.index_count(),
+                u16_indices: matches!(mesh.indices, Indices::U16(_)),
+            })
+        }
+
+        // The mesh is replaced or its section unloaded: the range returns to the pool a few frames later.
+        pub fn free_mesh(&mut self, alloc: MeshAlloc) {
+            self.pending_free.push_back((self.frame, alloc));
+        }
+
+        pub fn take_uploads(&mut self) -> (Vec<PageRequest>, Vec<Upload>) {
+            (std::mem::take(&mut self.requests), std::mem::take(&mut self.uploads))
+        }
+
+        // Creates the new pages and writes everything queued; returns the number of writes.
+        pub fn flush(&mut self, backend: &mut impl GpuBackend) -> usize {
+            let (requests, uploads) = self.take_uploads();
+            for r in &requests {
+                backend.create_page(r.kind, r.page, r.size);
+            }
+            for u in &uploads {
+                backend.write(u.kind, u.page, u.offset, &u.data);
+            }
+            uploads.len()
+        }
+
+        pub fn used_bytes(&self) -> u64 {
+            self.vertex.used() + self.index.used()
+        }
+
+        pub fn capacity_bytes(&self) -> u64 {
+            self.vertex.capacity() + self.index.capacity()
+        }
+
+        pub fn page_count(&self) -> usize {
+            self.vertex.pages.len() + self.index.pages.len()
+        }
+
+        pub fn usage_percent(&self) -> f32 {
+            let capacity = self.capacity_bytes();
+            if capacity == 0 { 0.0 } else { self.used_bytes() as f32 * 100.0 / capacity as f32 }
+        }
+    }
+
+    // Upload sizes are multiples of ALIGN (wgpu requires multiples of 4).
+    fn pad(mut data: Vec<u8>) -> Vec<u8> {
+        let len = align_up(data.len() as u64) as usize;
+        data.resize(len, 0);
+        data
+    }
+
+    // Draws that read the same pair of pages and the same index format: one multi_draw_indexed_indirect each.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct ArenaBatch {
+        pub vertex_page: u32,
+        pub index_page: u32,
+        pub u16_indices: bool,
+        pub commands: Vec<DrawIndexedIndirect>,
+        // vec4 per draw: camera-relative section origin, as in `MaterialBatch::origins`.
+        pub origins: Vec<[f32; 4]>,
+    }
+
+    impl ArenaBatch {
+        pub fn command_bytes(&self) -> Vec<u8> {
+            self.commands.iter().flat_map(|c| c.to_bytes()).collect()
+        }
+    }
+
+    // Groups the visible sections (in drawing order) by page pair. `origin` is `vertex_pack::section_offset`.
+    pub fn build_batches(items: &[([f32; 3], MeshAlloc)]) -> Vec<ArenaBatch> {
+        let mut batches: Vec<ArenaBatch> = Vec::new();
+        for (origin, mesh) in items {
+            let key = (mesh.vertices.page, mesh.indices.page, mesh.u16_indices);
+            let at = match batches.iter().position(|b| (b.vertex_page, b.index_page, b.u16_indices) == key) {
+                Some(i) => i,
+                None => {
+                    batches.push(ArenaBatch { vertex_page: key.0, index_page: key.1, u16_indices: key.2, ..ArenaBatch::default() });
+                    batches.len() - 1
+                }
+            };
+            let batch = &mut batches[at];
+            batch.commands.push(DrawIndexedIndirect {
+                index_count: mesh.index_count,
+                instance_count: 1,
+                first_index: mesh.first_index(),
+                base_vertex: mesh.base_vertex(),
+                first_instance: batch.origins.len() as u32,
+            });
+            batch.origins.push([origin[0], origin[1], origin[2], 0.0]);
+        }
+        batches
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// v4: automatic wiring (mesher hook -> resident meshes -> GPU arena -> per-frame draw lists)
+// ---------------------------------------------------------------------------------------------
+// The mixin hooks call this module and nothing else:
+//   mesher hook  (Mesher::mesh, RETURN)   -> `on_section_meshed`   builds + stores + uploads the meshes
+//   block hook   (Game::set_block, HEAD)  -> `on_block_changed`    drops the stale meshes
+//   render hook  (Renderer::draw_frame)   -> `begin_frame`         flushes uploads, publishes the FramePlan
+//   tables hook  (MeshTables::new, RETURN)-> `configure_tables`    opacity + fluid / shape tables
+pub mod pipeline {
+    use super::draw_batcher::{self, DrawIndexedIndirect, MaterialMesh};
+    use super::engine::{self, SectionMeshes};
+    use super::gpu_arena::{self, Arena, ArenaBatch, GpuBackend, MeshAlloc};
+    use super::greedy_mesh::MeshJob;
+    use super::section::{index, BlockId, BlockProps, Face, Neighbors, Section, VOLUME};
+    use super::special_blocks::{Shape, SpecialRegistry};
+    use super::stats;
+    use super::vertex_pack;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+
+    // What the hooks know about one block state.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct BlockTraits {
+        pub opaque: bool,
+        // Translucent blocks that hide the shared face between two of themselves (glass, leaves, ice).
+        pub hides_same: bool,
+        pub shape: Option<Shape>,
+    }
+
+    struct Tables {
+        props: BlockProps,
+        registry: SpecialRegistry,
+    }
+
+    fn tables() -> &'static RwLock<Tables> {
+        static TABLES: OnceLock<RwLock<Tables>> = OnceLock::new();
+        TABLES.get_or_init(|| RwLock::new(Tables { props: BlockProps::new(), registry: SpecialRegistry::new() }))
+    }
+
+    static ACTIVE: AtomicBool = AtomicBool::new(true);
+
+    // The whole pipeline can be paused (the hooks then return immediately).
+    pub fn set_active(on: bool) {
+        ACTIVE.store(on, Ordering::Relaxed);
+    }
+
+    pub fn active() -> bool {
+        ACTIVE.load(Ordering::Relaxed)
+    }
+
+    // Fills the opacity / special-shape tables once the game's block states are known.
+    // Every previously built mesh is dropped (the tables changed).
+    pub fn configure_tables(count: usize, describe: impl Fn(u32) -> BlockTraits) {
+        let mut props = BlockProps::new();
+        let mut registry = SpecialRegistry::new();
+        for raw in 1..count.min(65536) {
+            let t = describe(raw as u32);
+            let id = raw as BlockId;
+            props.set_opaque(id, t.opaque);
+            props.set_cull_same(id, t.hides_same);
+            if let Some(shape) = t.shape {
+                registry.register(id, shape);
+            }
+        }
+        registry.apply_to_props(&mut props);
+        {
+            let mut guard = tables().write().unwrap_or_else(|p| p.into_inner());
+            *guard = Tables { props, registry };
+        }
+        engine::clear_mesh_cache();
+        lock().clear();
+    }
+
+    // Registers one extra shape (stairs, fences ... by name through `special_blocks::classify`).
+    pub fn register_shape(id: BlockId, shape: Shape) {
+        let mut guard = tables().write().unwrap_or_else(|p| p.into_inner());
+        let Tables { props, registry } = &mut *guard;
+        registry.register(id, shape);
+        registry.apply_to_props(props);
+    }
+
+    // Everything the mesher needs of one section, owned (the hook runs on a worker thread).
+    pub struct SectionSnapshot {
+        pub pos: [i32; 3],
+        section: Section,
+        // Only the layer touching this section is filled (that is all culling and AO read).
+        neighbors: [Option<Section>; 6],
+        light: Vec<u8>,
+        version: Option<u64>,
+    }
+
+    fn to_id(raw: u32) -> BlockId {
+        raw.min(u16::MAX as u32) as BlockId
+    }
+
+    impl SectionSnapshot {
+        // `sample(x, y, z)` takes section-local coordinates -1..=16 and returns (block state id, packed light).
+        pub fn capture(pos: [i32; 3], version: Option<u64>, sample: impl Fn(i32, i32, i32) -> (u32, u8)) -> Self {
+            let mut blocks = vec![0 as BlockId; VOLUME];
+            let mut light = vec![0u8; VOLUME];
+            for y in 0..16usize {
+                for z in 0..16usize {
+                    for x in 0..16usize {
+                        let (id, l) = sample(x as i32, y as i32, z as i32);
+                        blocks[index(x, y, z)] = to_id(id);
+                        light[index(x, y, z)] = l;
+                    }
+                }
+            }
+            let mut neighbors: [Option<Section>; 6] = Default::default();
+            for face in Face::ALL {
+                let [dx, dy, dz] = face.offset();
+                let axis = if dx != 0 { 0 } else if dy != 0 { 1 } else { 2 };
+                let positive = dx + dy + dz > 0;
+                let (a, b) = match axis {
+                    0 => (1, 2),
+                    1 => (0, 2),
+                    _ => (0, 1),
+                };
+                let mut layer = Section::empty();
+                for u in 0..16i32 {
+                    for v in 0..16i32 {
+                        let mut s = [0i32; 3];
+                        s[axis] = if positive { 16 } else { -1 };
+                        s[a] = u;
+                        s[b] = v;
+                        let mut q = [0usize; 3];
+                        q[axis] = if positive { 0 } else { 15 };
+                        q[a] = u as usize;
+                        q[b] = v as usize;
+                        layer.set(q[0], q[1], q[2], to_id(sample(s[0], s[1], s[2]).0));
+                    }
+                }
+                neighbors[face as usize] = Some(layer);
+            }
+            let section = Section::from_blocks(blocks).unwrap_or_else(Section::empty);
+            Self { pos, section, neighbors, light, version }
+        }
+
+        fn job(&self, lod: u8) -> MeshJob<'_> {
+            let mut nb = Neighbors::default();
+            for face in Face::ALL {
+                if let Some(s) = &self.neighbors[face as usize] {
+                    nb = nb.with(face, s);
+                }
+            }
+            MeshJob { pos: self.pos, section: &self.section, neighbors: nb, light: Some(&self.light), version: self.version, lod }
+        }
+    }
+
+    // Allocation slots of one resident section.
+    const TERRAIN_OPAQUE: usize = 0;
+    const TERRAIN_TRANSLUCENT: usize = 1;
+    const SPECIAL_OPAQUE: usize = 2;
+    const SPECIAL_TRANSLUCENT: usize = 3;
+
+    struct Resident {
+        allocs: [Option<MeshAlloc>; 4],
+    }
+
+    struct State {
+        sections: HashMap<[i32; 3], Resident>,
+        // Terrain vertices and special vertices have different layouts: separate arenas (separate buffers).
+        terrain: Arena,
+        special: Arena,
+        frame: u64,
+        latest: Option<Arc<FramePlan>>,
+    }
+
+    impl State {
+        fn new() -> Self {
+            Self { sections: HashMap::new(), terrain: Arena::new(), special: Arena::new(), frame: 0, latest: None }
+        }
+
+        fn arena_of(&mut self, slot: usize) -> &mut Arena {
+            if slot < SPECIAL_OPAQUE { &mut self.terrain } else { &mut self.special }
+        }
+
+        fn forget(&mut self, pos: [i32; 3]) -> bool {
+            let Some(old) = self.sections.remove(&pos) else {
+                return false;
+            };
+            for (slot, alloc) in old.allocs.into_iter().enumerate() {
+                if let Some(alloc) = alloc {
+                    self.arena_of(slot).free_mesh(alloc);
+                }
+            }
+            true
+        }
+
+        fn clear(&mut self) {
+            let positions: Vec<[i32; 3]> = self.sections.keys().copied().collect();
+            for pos in positions {
+                self.forget(pos);
+            }
+            self.latest = None;
+        }
+    }
+
+    fn lock() -> MutexGuard<'static, State> {
+        static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+        STATE.get_or_init(|| Mutex::new(State::new())).lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    // Mesher hook: builds the optimized terrain mesh and the fluid / special-block mesh of a section and
+    // moves both into the GPU arena. Returns how many meshes went to the arena (0 = nothing to draw or arena full).
+    pub fn on_section_meshed(snapshot: &SectionSnapshot, lod: u8) -> usize {
+        if !active() {
+            return 0;
+        }
+        let guard = tables().read().unwrap_or_else(|p| p.into_inner());
+        let job = [snapshot.job(lod)];
+        let built: Vec<SectionMeshes> = engine::build_all(&job, &guard.props, &guard.registry);
+        let Some(meshes) = built.into_iter().next() else {
+            return 0;
+        };
+        let terrain = draw_batcher::split_material(&meshes.terrain, &guard.props);
+        drop(guard);
+        let parts = [&terrain.opaque, &terrain.translucent, &meshes.special.opaque, &meshes.special.translucent];
+        let mut state = lock();
+        state.forget(snapshot.pos);
+        let mut allocs: [Option<MeshAlloc>; 4] = [None; 4];
+        let mut stored = 0;
+        for (slot, mesh) in parts.into_iter().enumerate() {
+            allocs[slot] = state.arena_of(slot).alloc_mesh(mesh);
+            stored += allocs[slot].is_some() as usize;
+        }
+        state.sections.insert(snapshot.pos, Resident { allocs });
+        stored
+    }
+
+    // Block hook: a block at world coordinates changed; the section and its neighbours are rebuilt on the
+    // next mesher pass (Horizon queues that itself), their stale meshes leave the arena now.
+    pub fn on_block_changed(block: [i32; 3]) {
+        if !active() {
+            return;
+        }
+        engine::on_block_changed(block);
+        let section = block.map(|v| v >> 4);
+        let mut state = lock();
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    state.forget([section[0] + dx, section[1] + dy, section[2] + dz]);
+                }
+            }
+        }
+    }
+
+    // A section left the loaded area.
+    pub fn on_section_unloaded(pos: [i32; 3]) {
+        lock().forget(pos);
+    }
+
+    // The draw lists of one frame, per material, grouped by arena pages.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct FramePlan {
+        pub frame: u64,
+        pub terrain_opaque: Vec<ArenaBatch>,
+        pub terrain_translucent: Vec<ArenaBatch>,
+        pub special_opaque: Vec<ArenaBatch>,
+        pub special_translucent: Vec<ArenaBatch>,
+        pub sections: u32,
+        pub draw_calls_unbatched: u32,
+        pub draw_calls: u32,
+    }
+
+    impl FramePlan {
+        pub fn is_empty(&self) -> bool {
+            self.sections == 0
+        }
+    }
+
+    // Render hook (once per frame, before the world is drawn): frees old ranges, creates / fills the arena
+    // buffers through `backend`, and publishes the frame's draw lists (`latest`). `visible` is the frustum
+    // test (`engine::visible_sections` for a batch, or `|_| true`), `max_distance` is in sections.
+    pub fn begin_frame(
+        frame: u64,
+        camera: [f64; 3],
+        max_distance: f64,
+        visible: impl Fn([i32; 3]) -> bool,
+        backend: &mut impl GpuBackend,
+    ) -> Arc<FramePlan> {
+        let mut state = lock();
+        state.frame = frame;
+        state.terrain.begin_frame(frame);
+        state.special.begin_frame(frame);
+        state.terrain.flush(backend);
+        state.special.flush(backend);
+        stats::set_arena(
+            state.terrain.used_bytes() + state.special.used_bytes(),
+            state.terrain.capacity_bytes() + state.special.capacity_bytes(),
+        );
+
+        let limit2 = max_distance * max_distance * 256.0;
+        // (distance^2, origin, allocation) per slot.
+        let mut lists: [Vec<(f64, [f32; 3], MeshAlloc)>; 4] = Default::default();
+        let mut sections = 0u32;
+        for (pos, resident) in &state.sections {
+            let center = |a: usize| pos[a] as f64 * 16.0 + 8.0 - camera[a];
+            let dist2 = center(0) * center(0) + center(1) * center(1) + center(2) * center(2);
+            if dist2 > limit2 || !visible(*pos) {
+                continue;
+            }
+            sections += 1;
+            let origin = vertex_pack::section_offset(*pos, camera);
+            for (slot, alloc) in resident.allocs.iter().enumerate() {
+                if let Some(alloc) = alloc {
+                    lists[slot].push((dist2, origin, *alloc));
+                }
+            }
+        }
+        let mut plan = FramePlan { frame, sections, ..FramePlan::default() };
+        let mut batches: [Vec<ArenaBatch>; 4] = Default::default();
+        for (slot, list) in lists.iter_mut().enumerate() {
+            // Opaque front to back (early depth rejection), translucent back to front (blending).
+            let translucent = slot == TERRAIN_TRANSLUCENT || slot == SPECIAL_TRANSLUCENT;
+            list.sort_by(|a, b| if translucent { b.0.total_cmp(&a.0) } else { a.0.total_cmp(&b.0) });
+            let items: Vec<([f32; 3], MeshAlloc)> = list.iter().map(|&(_, o, m)| (o, m)).collect();
+            batches[slot] = gpu_arena::build_batches(&items);
+            plan.draw_calls_unbatched += items.len() as u32;
+            plan.draw_calls += batches[slot].len() as u32;
+        }
+        let [a, b, c, d] = batches;
+        plan.terrain_opaque = a;
+        plan.terrain_translucent = b;
+        plan.special_opaque = c;
+        plan.special_translucent = d;
+        stats::record_draws(plan.draw_calls_unbatched as u64, plan.draw_calls as u64);
+        let plan = Arc::new(plan);
+        state.latest = Some(Arc::clone(&plan));
+        plan
+    }
+
+    // The plan the render hook published last (read it from the draw code).
+    pub fn latest() -> Option<Arc<FramePlan>> {
+        lock().latest.clone()
+    }
+
+    pub fn resident_sections() -> usize {
+        lock().sections.len()
+    }
+
+    // The same commands as one concatenated `BatchPlan` (no arena): for backends without arena pages.
+    pub fn concatenated_plan(camera: [f64; 3], meshes: &[([i32; 3], SectionMeshes)]) -> draw_batcher::BatchPlan {
+        let guard = tables().read().unwrap_or_else(|p| p.into_inner());
+        engine::plan_draws_all(camera, meshes, &guard.props)
+    }
+
+    // One command list for tests and tools: a command per arena draw.
+    pub fn command_count(plan: &FramePlan) -> usize {
+        let sum = |batches: &[ArenaBatch]| -> usize { batches.iter().map(|b| b.commands.len()).sum() };
+        sum(&plan.terrain_opaque) + sum(&plan.terrain_translucent) + sum(&plan.special_opaque) + sum(&plan.special_translucent)
+    }
+
+    // Keeps the command type in the public surface of this module (the arena batches carry it).
+    pub type Command = DrawIndexedIndirect;
+    pub type Special = MaterialMesh;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2355,7 +3878,29 @@ pub fn hud_lines(fps: f32) -> Vec<String> {
             stats::percent(s.draws_unbatched.saturating_sub(s.draws), s.draws_unbatched),
             s.lod_sections
         ),
+        format!("Special blocks: {} | quads: {}", on_off(config::SPECIAL_BLOCKS), s.special_quads),
+        format!(
+            "GPU arena: {:.1}/{:.1} MiB ({:.0}%)",
+            s.arena_used as f32 / MIB,
+            s.arena_capacity as f32 / MIB,
+            stats::percent(s.arena_used, s.arena_capacity)
+        ),
     ]
+}
+
+const MIB: f32 = 1024.0 * 1024.0;
+
+// Colour of the GPU arena line on the F8 screen: green, yellow above 75 %, red above 90 % full.
+pub fn arena_color() -> u32 {
+    let s = stats::snapshot();
+    let used = stats::percent(s.arena_used, s.arena_capacity);
+    if used > 90.0 {
+        0xFF5555
+    } else if used > 75.0 {
+        0xFFFF55
+    } else {
+        0x55FF55
+    }
 }
 
 fn on_off(option: usize) -> &'static str {
@@ -2866,14 +4411,15 @@ mod tests {
 
     #[test]
     fn v3_options_defaults_and_buttons() {
-        assert_eq!(config::TOGGLES.len(), 9);
+        assert_eq!(config::TOGGLES.len(), 10);
+        assert_eq!(config::TOGGLES[config::SPECIAL_BLOCKS].0, "special_blocks");
         assert_eq!(config::TOGGLES[config::SMOOTH_LIGHTING].0, "smooth_lighting");
         assert_eq!(config::TOGGLES[config::DISTANCE_LOD].0, "distance_lod");
         assert_eq!(config::TOGGLES[config::DRAW_BATCHING].0, "draw_batching");
         assert_eq!(settings_buttons().len(), config::TOGGLES.len() + 1);
         let last = settings_buttons().pop().unwrap_or_default();
         assert!(last.starts_with("LOD distance:"), "{last}");
-        assert_eq!(VERSION, "3.0.0");
+        assert_eq!(VERSION, "4.0.0");
     }
 
     #[test]
@@ -2963,5 +4509,238 @@ mod tests {
         let lines = hud_lines(60.0);
         assert!(lines.iter().any(|l| l.starts_with("Polygons saved:")), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("Draw calls:")), "{lines:?}");
+
+        // v4: tables -> mesher hook -> arena -> frame plan (global state, so it lives in this test too).
+        config::set(config::SPECIAL_BLOCKS, true);
+        pipeline::configure_tables(16, |id| pipeline::BlockTraits {
+            opaque: id == STONE as u32,
+            hides_same: id == GLASS as u32,
+            shape: (id == WATER as u32)
+                .then_some(special_blocks::Shape::Fluid { family: special_blocks::FAMILY_WATER, level: 0 }),
+        });
+        let snapshot = pipeline::SectionSnapshot::capture([0, 0, 0], None, |x, y, z| {
+            let inside = (0..16).contains(&x) && (0..16).contains(&y) && (0..16).contains(&z);
+            let id = if !inside {
+                0
+            } else if y < 4 {
+                STONE as u32
+            } else if y == 4 && x < 8 {
+                WATER as u32
+            } else {
+                0
+            };
+            (id, 0xF0)
+        });
+        // Terrain (stone) and water (translucent special mesh) reach the arena.
+        assert_eq!(pipeline::on_section_meshed(&snapshot, 0), 2);
+        assert_eq!(pipeline::resident_sections(), 1);
+        let mut rec = Recorder { pages: 0, writes: 0 };
+        let frame = pipeline::begin_frame(1, [8.0, 8.0, 8.0], 8.0, |_| true, &mut rec);
+        assert_eq!(frame.sections, 1);
+        assert_eq!((frame.terrain_opaque.len(), frame.special_translucent.len()), (1, 1));
+        assert!(frame.terrain_translucent.is_empty() && frame.special_opaque.is_empty());
+        assert_eq!((rec.pages, rec.writes), (4, 4));
+        assert_eq!(pipeline::command_count(&frame), 2);
+        assert!(pipeline::latest().is_some_and(|p| p.frame == 1));
+        on_frame(Duration::from_millis(8), |_| None);
+        let lines = hud_lines(60.0);
+        assert!(lines.iter().any(|l| l.starts_with("Special blocks: ON")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("GPU arena:") && !l.contains("0.0/0.0")), "{lines:?}");
+        // Special option OFF: water is meshed as a plain (translucent) cube by the terrain mesher.
+        config::set(config::SPECIAL_BLOCKS, false);
+        config::set(config::MESH_CACHING, false);
+        let (reg, p2) = water_registry();
+        let mut lone = Section::empty();
+        lone.set(4, 4, 4, WATER);
+        let lone_jobs = [greedy_mesh::MeshJob { pos: [3, 3, 3], section: &lone, neighbors: Neighbors::default(), light: None, version: Some(77), lod: 0 }];
+        let off = engine::build_all(&lone_jobs, &p2, &reg);
+        assert!(off[0].special.opaque.is_empty() && off[0].special.translucent.is_empty());
+        assert_eq!(off[0].terrain.vertex_count(), 24);
+        config::set(config::SPECIAL_BLOCKS, true);
+        let on = engine::build_all(&lone_jobs, &p2, &reg);
+        assert_eq!(on[0].terrain.vertex_count(), 0, "water left the cube mesh");
+        assert_eq!(on[0].special.translucent.vertex_count(), 24);
+        let all = [([3, 3, 3], on[0].clone())];
+        let plan = engine::plan_draws_all([0.0; 3], &all, &p2);
+        assert_eq!(plan.draw_calls, 1);
+        assert_eq!(plan.special_translucent.commands.len(), 1);
+        config::set(config::SPECIAL_BLOCKS, true);
+        config::set(config::MESH_CACHING, true);
+        // A block edit drops the meshes of that section and its neighbours.
+        pipeline::on_block_changed([1, 1, 1]);
+        assert_eq!(pipeline::resident_sections(), 0);
+    }
+
+    // ----- v4 -----
+
+    const WATER: BlockId = 10;
+    const FENCE: BlockId = 11;
+    const STAIRS: BlockId = 12;
+
+    fn water_registry() -> (special_blocks::SpecialRegistry, BlockProps) {
+        let mut reg = special_blocks::SpecialRegistry::new();
+        reg.register(WATER, special_blocks::Shape::Fluid { family: special_blocks::FAMILY_WATER, level: 0 });
+        reg.register(FENCE, special_blocks::Shape::Fence);
+        reg.register(STAIRS, special_blocks::Shape::Stairs { facing: Face::PosX, top: false });
+        reg.register(13, special_blocks::Shape::Cross);
+        let mut p = props();
+        reg.apply_to_props(&mut p);
+        (reg, p)
+    }
+
+    fn special_mesh(s: &Section, p: &BlockProps, reg: &special_blocks::SpecialRegistry) -> draw_batcher::MaterialMesh {
+        special_blocks::mesh_section(s, &Neighbors::default(), p, reg, None, true, false)
+    }
+
+    #[test]
+    fn special_blocks_are_stripped_and_never_hide_faces() {
+        let (reg, p) = water_registry();
+        let mut s = Section::filled(STONE);
+        s.set(5, 5, 5, WATER);
+        let stripped = reg.strip(&s).expect("water is present");
+        assert_eq!(stripped.get(5, 5, 5), AIR);
+        assert!(reg.strip(&Section::filled(STONE)).is_none());
+        // The six stones around the water now show their face towards it.
+        let mask = compute_mask(&stripped, &Neighbors::default(), &p, Execution::Sequential);
+        assert_eq!(mask.visible_faces, 6 * 256 + 6);
+        assert!(!p.is_opaque(WATER) && !p.hides_same(WATER));
+    }
+
+    #[test]
+    fn lone_water_block_has_six_faces_and_a_lowered_surface() {
+        let (reg, p) = water_registry();
+        let mut s = Section::empty();
+        s.set(4, 4, 4, WATER);
+        let mesh = special_mesh(&s, &p, &reg);
+        assert!(mesh.opaque.is_empty());
+        assert_eq!(mesh.translucent.vertex_count(), 6 * 4);
+        let tops: Vec<_> = mesh
+            .translucent
+            .vertices
+            .iter()
+            .map(|&v| special_blocks::unpack(v))
+            .filter(|v| v.face == Face::PosY as u8)
+            .collect();
+        assert_eq!(tops.len(), 4);
+        // Source next to air: weighted average of the corner (vanilla), below the full 14/16.
+        assert!(tops.iter().all(|v| v.pos[1] == 4 * 16 + 11), "{tops:?}");
+    }
+
+    #[test]
+    fn water_under_water_has_no_top_and_neighbours_share_no_side() {
+        let (reg, p) = water_registry();
+        let mut s = Section::empty();
+        s.set(4, 4, 4, WATER);
+        s.set(4, 5, 4, WATER);
+        s.set(5, 4, 4, WATER);
+        let mesh = special_mesh(&s, &p, &reg);
+        let faces = |face: Face| {
+            mesh.translucent.vertices.iter().filter(|&&v| special_blocks::unpack(v).face == face as u8).count() / 4
+        };
+        // (4,4,4) is covered by water above, (5,4,4) and (4,5,4) show their tops; PosX of (4,4,4) is hidden.
+        assert_eq!(faces(Face::PosY), 2);
+        assert_eq!(faces(Face::PosX), 2);
+    }
+
+    #[test]
+    fn plants_slabs_stairs_and_fences_make_their_own_geometry() {
+        let (reg, p) = water_registry();
+        let mut s = Section::empty();
+        s.set(2, 2, 2, 13);
+        let cross = special_mesh(&s, &p, &reg);
+        assert!(cross.translucent.is_empty());
+        assert_eq!(cross.opaque.vertex_count(), 16);
+
+        let mut s = Section::empty();
+        s.set(2, 2, 2, STAIRS);
+        assert_eq!(special_mesh(&s, &p, &reg).opaque.vertex_count(), 14 * 4);
+
+        let mut s = Section::empty();
+        s.set(5, 5, 5, FENCE);
+        assert_eq!(special_mesh(&s, &p, &reg).opaque.vertex_count(), 6 * 4);
+        s.set(6, 5, 5, STONE);
+        assert_eq!(special_mesh(&s, &p, &reg).opaque.vertex_count(), 6 * 4 + 8 * 4);
+    }
+
+    #[test]
+    fn special_vertices_round_trip_and_names_classify() {
+        let v = special_blocks::Vertex { pos: [256, 17, 3], face: 6, uv: [16, 9], light: 0xF3, block: 54321 };
+        assert_eq!(special_blocks::unpack(special_blocks::pack(v)), v);
+        use special_blocks::{classify, Shape};
+        assert_eq!(classify("minecraft:water", &[("level", "3")]), Some(Shape::Fluid { family: 0, level: 3 }));
+        assert_eq!(classify("minecraft:lava", &[("level", "9")]), Some(Shape::Fluid { family: 1, level: 8 }));
+        assert_eq!(
+            classify("minecraft:oak_stairs", &[("facing", "east"), ("half", "top")]),
+            Some(Shape::Stairs { facing: Face::PosX, top: true })
+        );
+        assert_eq!(classify("minecraft:oak_slab", &[("type", "double")]), None);
+        assert_eq!(classify("minecraft:oak_fence_gate", &[]), None);
+        assert_eq!(classify("minecraft:dandelion", &[]), Some(Shape::Cross));
+        assert_eq!(classify("minecraft:stone", &[]), None);
+    }
+
+    struct Recorder {
+        pages: usize,
+        writes: usize,
+    }
+
+    impl gpu_arena::GpuBackend for Recorder {
+        fn create_page(&mut self, _: gpu_arena::BufferKind, _: u32, _: u64) {
+            self.pages += 1;
+        }
+
+        fn write(&mut self, _: gpu_arena::BufferKind, _: u32, _: u64, data: &[u8]) {
+            assert_eq!(data.len() % 4, 0);
+            self.writes += 1;
+        }
+    }
+
+    fn one_quad() -> vertex_pack::PackedMesh {
+        vertex_pack::PackedMesh { vertices: vec![1, 2, 3, 4], indices: vertex_pack::Indices::U16(vec![0, 1, 2, 0, 2, 3]) }
+    }
+
+    #[test]
+    fn arena_suballocates_reuses_after_the_frames_in_flight_and_flushes() {
+        let mut arena = gpu_arena::Arena::with_page_sizes(1024, 1024);
+        let mesh = one_quad();
+        let a = arena.alloc_mesh(&mesh).expect("fits");
+        let b = arena.alloc_mesh(&mesh).expect("fits");
+        assert_eq!(a.vertices.page, b.vertices.page);
+        assert_ne!(a.vertices.offset, b.vertices.offset);
+        assert_eq!(arena.page_count(), 2);
+        let mut rec = Recorder { pages: 0, writes: 0 };
+        assert_eq!(arena.flush(&mut rec), 4);
+        assert_eq!((rec.pages, rec.writes), (2, 4));
+        assert_eq!(arena.flush(&mut rec), 0);
+
+        arena.begin_frame(10);
+        arena.free_mesh(a);
+        let used = arena.used_bytes();
+        arena.begin_frame(11);
+        assert_eq!(arena.used_bytes(), used, "the GPU may still read it");
+        arena.begin_frame(13);
+        assert!(arena.used_bytes() < used);
+        let c = arena.alloc_mesh(&mesh).expect("fits");
+        assert_eq!(c.vertices.offset, a.vertices.offset, "the freed range is reused");
+        assert!(arena.usage_percent() > 0.0);
+    }
+
+    #[test]
+    fn arena_batches_group_by_page_pair_and_empty_meshes_are_skipped() {
+        let mut arena = gpu_arena::Arena::with_page_sizes(64, 64);
+        let mesh = one_quad();
+        assert!(arena.alloc_mesh(&vertex_pack::PackedMesh::default()).is_none());
+        let allocs: Vec<_> = (0..4).filter_map(|_| arena.alloc_mesh(&mesh)).collect();
+        assert_eq!(allocs.len(), 4);
+        // 32 bytes of vertices per mesh, 64-byte pages: two meshes per vertex page.
+        assert_eq!(allocs[0].vertices.page, allocs[1].vertices.page);
+        assert_ne!(allocs[1].vertices.page, allocs[2].vertices.page);
+        let items: Vec<([f32; 3], gpu_arena::MeshAlloc)> =
+            allocs.iter().enumerate().map(|(i, m)| ([i as f32, 0.0, 0.0], *m)).collect();
+        let batches = gpu_arena::build_batches(&items);
+        assert!(batches.len() >= 2);
+        assert_eq!(batches.iter().map(|b| b.commands.len()).sum::<usize>(), 4);
+        assert_eq!(batches[0].command_bytes().len(), batches[0].commands.len() * 20);
+        assert_eq!(batches[0].commands[1].first_instance, 1);
     }
 }

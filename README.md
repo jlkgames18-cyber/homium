@@ -17,6 +17,9 @@ A Sodium-style rendering helper written as a **native Horizon mod** (horizon-mix
 | **v3** Distance LOD: sections beyond the player's distance are meshed on a 2x2x2 / 4x4x4 / 8x8x8 grid (far fewer triangles) | `runtime.rs` → `lod_mesher` |
 | **v3** Draw batching: Opaque / Translucent split, front-to-back / back-to-front sorting, one multi-draw indirect batch per material | `runtime.rs` → `draw_batcher` |
 | Facade used by the mesher: private rayon pool, honours the in-game options, feeds the HUD | `runtime.rs` → `engine` |
+| **v4** Fluids and non-cubic blocks: water / lava levels with smooth corner heights, cross plants, slabs, stairs, fences; own mesh, never greedy-merged, never hide solid faces | `runtime.rs` → `special_blocks` |
+| **v4** GPU arena: vertex / index sub-allocation inside a few big wgpu pages, ring-delayed reuse | `runtime.rs` → `gpu_arena` |
+| **v4** Automatic wiring: tables / mesher / block-update / render hooks, resident meshes, per-frame draw plan | `runtime.rs` → `pipeline`, `tables_hook.rs`, `mesher_hook.rs`, `block_hook.rs`, `render_hook.rs`, `bridge.rs` |
 | In-game options page (Options > Mods) + HUD + key (F8) | `list.rs`, `settings.rs`, `click.rs`, `hud.rs`, `key.rs` |
 | Render-loop hook (`native_frame`) | `frame.rs` |
 | Mixin manifest (what Horizon reads) | `mixins/horizon_rust_optimizer/horizon-mixin.toml` |
@@ -24,7 +27,7 @@ A Sodium-style rendering helper written as a **native Horizon mod** (horizon-mix
 
 Options (Options > Mods > Horizon Rust Optimizer): Hidden face culling, Frustum culling,
 Parallel processing, Statistics HUD, Greedy meshing, Mesh caching, **Smooth lighting**,
-**Distance LOD**, **Draw batching**, and the **LOD distance** button (4 / 6 / 8 / 12 / 16 / 24 / 32 chunks, default 12).
+**Distance LOD**, **Draw batching**, **Special block optimization** (v4), and the **LOD distance** button (4 / 6 / 8 / 12 / 16 / 24 / 32 chunks, default 12).
 Mesher mode = Greedy meshing (if ON) > Face culling (if ON) > Vanilla. The HUD key defaults to F8.
 
 ### What's new in v3
@@ -46,6 +49,39 @@ Mesher mode = Greedy meshing (if ON) > Face culling (if ON) > Vanilla. The HUD k
   loop over the commands, the data is the same.
 * **F8 HUD** - new lines: option states, polygons saved vs. vanilla (triangles), draw calls with the % batching
   saves, and the number of LOD sections.
+
+### What's new in v4
+
+* **Automatic wiring** - `horizon-mixin.toml` now hooks Horizon's real code, nothing is left to merge by hand:
+
+  | Hook | Target | Calls |
+  |---|---|---|
+  | `tables` (RETURN) | `horizon_client_render::mesher::MeshTables::new` | `pipeline::configure_tables`: opacity, "hides its twin", fluid blocks + level |
+  | `mesher` (RETURN) | `horizon_client_render::mesher::Mesher::mesh` | `pipeline::on_section_meshed`: cull + greedy + special blocks, then into the GPU arena |
+  | `block` (HEAD) | `horizon_client::game::remote::Game::set_block` | `pipeline::on_block_changed` (`on_block_changed`) |
+  | `draw` (HEAD) | `horizon_client_render::gfx::Renderer::draw_frame` | `pipeline::begin_frame`: creates arena pages, `queue.write_buffer`, publishes `pipeline::latest()` |
+
+  The runtime is injected into `horizon-client-render` (`pub mod horizon_rust_optimizer`, where the mesher and the
+  renderer live); `bridge.rs` re-exports it as `crate::game::horizon_rust_optimizer` for the F8 / options hooks, so
+  there is ONE set of options, caches and counters. `compatibility.json` pins the hashes of every hooked file.
+  The mesher hook leaves Horizon's own mesh untouched and shadows it; `pipeline::latest()` is the `FramePlan`
+  (the arena form of `BatchPlan`: indirect commands + camera-relative origins per page pair) for a draw pass that reads
+  the arena buffers. `engine::plan_draws_all` gives the same data as one concatenated `BatchPlan`.
+* **Special blocks** - `special_blocks::SpecialRegistry` maps block ids to a `Shape` (`Fluid { family, level }`, `Cross`,
+  `Slab`, `Stairs`, `Fence`; `classify(name, props)` does it by registry name). `strip()` makes them air for face culling,
+  greedy meshing and LOD, so they are never merged and never hide the faces of the solid blocks behind them
+  (`apply_to_props` also marks them non-opaque). Their own mesh uses 1/16-block positions (`special_blocks::WGSL_UNPACK`),
+  smooth vertex light, vanilla fluid corner heights (a fluid above = full height, neighbours averaged, sources weigh x10),
+  fence arms towards fences / solid blocks, non-overlapping stair boxes. Far LOD sections keep only their fluids.
+  `engine::build_all(jobs, props, registry)` returns `SectionMeshes { terrain, special }`; the special meshes have their own
+  position-keyed cache that is invalidated with `on_block_changed`.
+* **GPU arena** - `gpu_arena::Arena` hands out (page, offset) inside 64 MiB vertex / 32 MiB index pages and queues the
+  uploads (`flush(&mut impl GpuBackend)`); freed ranges are reused only `FRAMES_IN_FLIGHT` (3) frames later, free ranges
+  are coalesced, a full arena returns `None` (the vanilla path simply keeps drawing that section). No per-frame
+  buffer creation / destruction, so no allocation hitches when flying across chunks.
+* **F8 / options** - new option *Special block optimization* (OFF = special blocks are meshed like plain blocks), a
+  `Special blocks: ON | quads: N` line and a `GPU arena: used/reserved MiB (%)` gauge (green, yellow > 75 %, red > 90 %).
+* Package: `python3 tools/package.py` -> `target/horizon_rust_optimizer-4.0.0.hnmod`.
 
 ## Use it from the mesher / camera code
 
@@ -78,7 +114,7 @@ ones hide the face between two of themselves (`set_cull_same`).
 
 ```bash
 cargo test --release        # unit tests, no game needed
-python3 tools/package.py    # target/horizon_rust_optimizer-3.0.0.hnmod (source-only bundle)
+python3 tools/package.py    # target/horizon_rust_optimizer-4.0.0.hnmod (source-only bundle)
 ```
 
 To build it into a custom Horizon executable follow the official native-mod flow:
@@ -91,7 +127,12 @@ Rust 1.95.0, and clones of `horizon` and `horizon-mixins` at the revisions in `c
   workspace (`Cargo.lock` is the allow-list). If your Horizon revision lacks one of them, the
   staging step tells you which.
 * The `horizon-mod-api` crate is for data `.hmod` mods; native mixin mods do not use it.
-* The hook points inside the mesher itself change between Horizon versions, so the mesher/camera
-  call sites are left to you (see the usage above); everything else is wired.
+* The v4 hooks target functions of the pinned Horizon revision (`compatibility.json`); on another revision the
+  planner refuses the bundle instead of guessing. v4 was written without compiling (no `cargo` on the authoring
+  machine): run `cargo test --release` and `python3 tools/horizon.py check` first.
+* Only fluid blocks are registered automatically (from the mesher's block facts); stairs, slabs, fences and plants
+  are registered with `pipeline::register_shape(id, special_blocks::classify(name, props)?)`.
+* The mesher hook shadows Horizon's own mesh and publishes the arena draw plan; replacing Horizon's terrain draw pass with
+  the arena buffers needs a pipeline that matches its atlas / light bind groups, which stays Horizon's.
 
 MIT licensed.

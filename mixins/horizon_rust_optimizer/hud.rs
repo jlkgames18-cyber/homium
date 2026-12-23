@@ -1,4 +1,4 @@
-// The statistics box (F1 hides it like the rest of the HUD).
+// The statistics box on F8 (F1 hides it like the rest of the HUD): v4 adds the Special blocks line and the GPU arena gauge.
 fn horizon_rust_optimizer_hud(
     game: &mut crate::game::Game<'_>,
     batch: &mut horizon_client::hud::HudBatch,
@@ -20,7 +20,10 @@ fn horizon_rust_optimizer_hud(
     let h = 10.0 * lines.len() as f32 + 2.0;
     let (x, y) = corners.place(corner, w, h);
     game.native_fill(batch, [x, y, w, h], 0x80000000);
+    // The last line is the GPU arena gauge (green / yellow / red by how full the arena pages are).
+    let last = lines.len().saturating_sub(1);
     for (i, line) in lines.iter().enumerate() {
-        game.native_text(batch, line, [x + 2.0, y + 2.0 + 10.0 * i as f32], 0xFFFFFF, true);
+        let color = if i == last { m::arena_color() } else { 0xFFFFFF };
+        game.native_text(batch, line, [x + 2.0, y + 2.0 + 10.0 * i as f32], color, true);
     }
 }
