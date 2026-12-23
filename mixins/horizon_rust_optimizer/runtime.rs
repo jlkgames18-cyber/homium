@@ -8,23 +8,26 @@
 //   section   16x16x16 chunk sections, faces, neighbours, block opacity table
 //   face_cull parallel hidden-face / occlusion culling (rayon)
 //   frustum   fast AABB-vs-frustum culling (glam; ZeroToOne, MinusOneToOne and ReversedZ depth)
-//   greedy_mesh  parallel greedy meshing: coplanar faces of one block + light become one quad
-//   vertex_pack  one u64 per vertex (bit-packed) + 16-bit indices + camera-relative offsets
+//   greedy_mesh  parallel greedy meshing: coplanar faces of one block + light become one quad;
+//                v3 smooth lighting: per-corner light + vertex AO (faces shaded alike still merge)
+//   vertex_pack  one u64 per vertex (bit-packed, incl. 2-bit AO) + 16-bit indices + camera-relative offsets
 //   mesh_cache   position + version + mode -> finished mesh, LRU, invalidated on block edits
+//   lod_mesher   v3: far sections meshed on a coarser grid (2x2x2 / 4x4x4 / 8x8x8 blocks per cell)
+//   draw_batcher v3: Opaque / Translucent split + one multi-draw indirect batch per material
 //   config    the ON/OFF options shown in Options > Mods
 //   stats     per-frame counters shown on the HUD
 //   engine    the facade the mixin hooks and the mesher call (dedicated rayon pool, honours the options)
 
 use glam::{Mat4, Vec3, Vec4};
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::time::Duration;
 
 pub const ID: &str = "horizon_rust_optimizer";
 pub const NAME: &str = "Horizon Rust Optimizer";
-pub const VERSION: &str = "2.0.0";
+pub const VERSION: &str = "3.0.0";
 pub const DESCRIPTION: &str =
-    "Parallel face culling, greedy meshing, mesh caching, packed vertices and frustum culling.";
+    "Parallel face culling, greedy meshing, smooth lighting + AO, distance LOD, draw batching, mesh caching, packed vertices and frustum culling.";
 pub const AUTHOR: &str = "Horizon Rust Optimizer contributors";
 
 // The mod's keys, as Options > Mods lists them: name, label, default key.
@@ -518,7 +521,7 @@ pub mod frustum {
 // Options (Options > Mods)
 // ---------------------------------------------------------------------------------------------
 pub mod config {
-    use super::{AtomicU8, Ordering};
+    use super::{AtomicU16, AtomicU8, Ordering};
 
     pub const FACE_CULLING: usize = 0;
     pub const FRUSTUM_CULLING: usize = 1;
@@ -526,6 +529,9 @@ pub mod config {
     pub const HUD: usize = 3;
     pub const GREEDY_MESHING: usize = 4;
     pub const MESH_CACHING: usize = 5;
+    pub const SMOOTH_LIGHTING: usize = 6;
+    pub const DISTANCE_LOD: usize = 7;
+    pub const DRAW_BATCHING: usize = 8;
 
     // (key kept in the settings file, label on the button). The index is the option's number.
     pub const TOGGLES: &[(&str, &str)] = &[
@@ -535,13 +541,45 @@ pub mod config {
         ("hud", "Statistics HUD"),
         ("greedy_meshing", "Greedy meshing"),
         ("mesh_caching", "Mesh caching"),
+        ("smooth_lighting", "Smooth lighting"),
+        ("distance_lod", "Distance LOD"),
+        ("draw_batching", "Draw batching"),
     ];
 
-    const ALL: u8 = (1u8 << TOGGLES.len()) - 1;
+    // The LOD distance is a number, not an ON/OFF option: the button after the toggles cycles through
+    // these (in sections / chunks). Sections closer than this are drawn at full detail.
+    pub const LOD_KEY: &str = "lod_distance";
+    pub const LOD_CHOICES: [(u8, &str); 7] =
+        [(4, "4"), (6, "6"), (8, "8"), (12, "12"), (16, "16"), (24, "24"), (32, "32")];
+    static LOD_DISTANCE: AtomicU8 = AtomicU8::new(12);
+    static LOD_LOADED: AtomicU8 = AtomicU8::new(0);
+
+    pub fn lod_distance() -> u8 {
+        LOD_DISTANCE.load(Ordering::Relaxed)
+    }
+
+    pub fn set_lod_distance(value: u8) {
+        LOD_DISTANCE.store(value.clamp(2, 64), Ordering::Relaxed);
+        LOD_LOADED.store(1, Ordering::Relaxed);
+    }
+
+    // Next choice above the current one (wraps around); returns the text to keep in the settings file.
+    pub fn cycle_lod_distance() -> &'static str {
+        let current = lod_distance();
+        let (next, text) = LOD_CHOICES.iter().copied().find(|&(v, _)| v > current).unwrap_or(LOD_CHOICES[0]);
+        set_lod_distance(next);
+        text
+    }
+
+    pub fn lod_label() -> String {
+        format!("LOD distance: {} chunks", lod_distance())
+    }
+
+    const ALL: u16 = (1u16 << TOGGLES.len()) - 1;
 
     // Everything is ON until the settings files say otherwise.
-    static FLAGS: AtomicU8 = AtomicU8::new(ALL);
-    static LOADED: AtomicU8 = AtomicU8::new(0);
+    static FLAGS: AtomicU16 = AtomicU16::new(ALL);
+    static LOADED: AtomicU16 = AtomicU16::new(0);
 
     #[inline]
     pub fn enabled(option: usize) -> bool {
@@ -549,7 +587,7 @@ pub mod config {
     }
 
     pub fn set(option: usize, on: bool) {
-        let bit = 1u8 << option;
+        let bit = 1u16 << option;
         if on {
             FLAGS.fetch_or(bit, Ordering::Relaxed);
         } else {
@@ -560,6 +598,12 @@ pub mod config {
 
     // Reads every option once from the game's settings (`native_setting`); later calls are free.
     pub fn sync(read: impl Fn(&str) -> Option<String>) {
+        if LOD_LOADED.load(Ordering::Relaxed) == 0 {
+            if let Some(v) = read(LOD_KEY).and_then(|v| v.trim().parse::<u8>().ok()) {
+                set_lod_distance(v);
+            }
+            LOD_LOADED.store(1, Ordering::Relaxed);
+        }
         let loaded = LOADED.load(Ordering::Relaxed);
         if loaded == ALL {
             return;
@@ -587,10 +631,11 @@ pub mod stats {
     use super::{AtomicU64, Duration, Ordering};
 
     // Collected during a frame, moved to LAST_* by `roll` at the frame's end.
-    // 0 sections tested, 1 culled, 2 faces possible, 3 hidden, 4 faces before merging, 5 quads after, 6 cache hits, 7 misses.
+    // 0 sections tested, 1 culled, 2 faces possible, 3 hidden, 4 faces before merging, 5 quads after, 6 cache hits, 7 misses,
+    // 8 triangles vanilla would draw, 9 triangles drawn, 10 LOD sections, 11 draw calls unbatched, 12 draw calls issued.
     const ZERO: AtomicU64 = AtomicU64::new(0);
-    static ACC: [AtomicU64; 8] = [ZERO; 8];
-    static LAST: [AtomicU64; 8] = [ZERO; 8];
+    static ACC: [AtomicU64; 13] = [ZERO; 13];
+    static LAST: [AtomicU64; 13] = [ZERO; 13];
     static FRAME_EMA_US: AtomicU64 = AtomicU64::new(0);
 
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -603,6 +648,11 @@ pub mod stats {
         pub quads_merged: u64,
         pub cache_hits: u64,
         pub cache_misses: u64,
+        pub tris_baseline: u64,
+        pub tris_drawn: u64,
+        pub lod_sections: u64,
+        pub draws_unbatched: u64,
+        pub draws: u64,
         pub frame_ms: f32,
     }
 
@@ -624,6 +674,21 @@ pub mod stats {
     pub fn record_cache(hits: u64, misses: u64) {
         ACC[6].fetch_add(hits, Ordering::Relaxed);
         ACC[7].fetch_add(misses, Ordering::Relaxed);
+    }
+
+    // Triangles vanilla would draw (every face of every block) vs. what the meshers produced.
+    pub fn record_polygons(baseline: u64, drawn: u64) {
+        ACC[8].fetch_add(baseline, Ordering::Relaxed);
+        ACC[9].fetch_add(drawn, Ordering::Relaxed);
+    }
+
+    pub fn record_lod(sections: u64) {
+        ACC[10].fetch_add(sections, Ordering::Relaxed);
+    }
+
+    pub fn record_draws(unbatched: u64, issued: u64) {
+        ACC[11].fetch_add(unbatched, Ordering::Relaxed);
+        ACC[12].fetch_add(issued, Ordering::Relaxed);
     }
 
     // Smoothed frame time (exponential average, 1/16 weight).
@@ -655,6 +720,11 @@ pub mod stats {
             quads_merged: LAST[5].load(Ordering::Relaxed),
             cache_hits: LAST[6].load(Ordering::Relaxed),
             cache_misses: LAST[7].load(Ordering::Relaxed),
+            tris_baseline: LAST[8].load(Ordering::Relaxed),
+            tris_drawn: LAST[9].load(Ordering::Relaxed),
+            lod_sections: LAST[10].load(Ordering::Relaxed),
+            draws_unbatched: LAST[11].load(Ordering::Relaxed),
+            draws: LAST[12].load(Ordering::Relaxed),
             frame_ms: FRAME_EMA_US.load(Ordering::Relaxed) as f32 / 1000.0,
         }
     }
@@ -684,6 +754,10 @@ pub mod greedy_mesh {
         pub h: u8,
         pub block: BlockId,
         pub light: u8,
+        // v3, per corner in CORNERS order: AO level (0 open .. 3 darkest) and smooth light.
+        // Flat meshing: ao = [0; 4], corner_light = [light; 4].
+        pub ao: [u8; 4],
+        pub corner_light: [u8; 4],
     }
 
     // (normal axis, u axis, v axis) per face, chosen so that u x v = +normal (axes: 0 = X, 1 = Y, 2 = Z).
@@ -737,6 +811,20 @@ pub mod greedy_mesh {
         }
     }
 
+    // Same, but the diagonal follows the AO (anisotropy fix): split along the darker pair so a shaded
+    // corner does not bleed across the quad. Identical to `quad_indices` for flat shading.
+    pub const fn quad_indices_ao(face: Face, base: u32, ao: [u8; 4]) -> [u32; 6] {
+        if ao[0] + ao[2] > ao[1] + ao[3] {
+            if is_positive(face) {
+                [base + 1, base + 2, base + 3, base + 1, base + 3, base]
+            } else {
+                [base + 1, base + 3, base + 2, base + 1, base, base + 3]
+            }
+        } else {
+            quad_indices(face, base)
+        }
+    }
+
     #[derive(Clone, Debug, Default)]
     pub struct GreedyMesh {
         pub quads: Vec<Quad>,
@@ -763,6 +851,16 @@ pub mod greedy_mesh {
 
         // One 1x1 quad per visible face: the result of plain face culling, in the same format.
         pub fn from_faces(mask: &FaceMask, section: &Section, light: Option<&[u8]>) -> Self {
+            Self::from_faces_ao(mask, section, light, None)
+        }
+
+        // Same, with smooth lighting + vertex AO per corner when `ao` is given.
+        pub fn from_faces_ao(
+            mask: &FaceMask,
+            section: &Section,
+            light: Option<&[u8]>,
+            ao: Option<AoContext<'_>>,
+        ) -> Self {
             let light = valid_light(light);
             let mut quads = Vec::with_capacity(mask.visible_faces as usize);
             for (i, &bits) in mask.bits().iter().enumerate() {
@@ -772,6 +870,8 @@ pub mod greedy_mesh {
                 let (x, z, y) = (i & 15, (i >> 4) & 15, i >> 8);
                 for face in Face::ALL {
                     if bits & face.bit() != 0 {
+                        let base = face_light(light, face, x, y, z);
+                        let shade = shade_of(section, ao.as_ref(), light, face, [x, y, z], base);
                         quads.push(Quad {
                             x: x as u8,
                             y: y as u8,
@@ -780,7 +880,9 @@ pub mod greedy_mesh {
                             w: 1,
                             h: 1,
                             block: section.blocks()[i],
-                            light: face_light(light, face, x, y, z),
+                            light: shade.light[0],
+                            ao: shade.ao,
+                            corner_light: shade.light,
                         });
                     }
                 }
@@ -799,15 +901,17 @@ pub mod greedy_mesh {
         // The chunk's update counter (bumped on every edit of it and of its neighbours' borders).
         // None: the cache derives a content hash instead (slower, always correct).
         pub version: Option<u64>,
+        // v3: level of detail chosen by the caller (`engine::lod_level`); 0 = full detail.
+        pub lod: u8,
     }
 
-    fn valid_light(light: Option<&[u8]>) -> Option<&[u8]> {
+    pub(super) fn valid_light(light: Option<&[u8]>) -> Option<&[u8]> {
         light.filter(|l| l.len() == VOLUME)
     }
 
     // The light a face receives: the block in front of it (own block at a section border).
     #[inline(always)]
-    fn face_light(light: Option<&[u8]>, face: Face, x: usize, y: usize, z: usize) -> u8 {
+    pub(super) fn face_light(light: Option<&[u8]>, face: Face, x: usize, y: usize, z: usize) -> u8 {
         let Some(l) = light else {
             return 0;
         };
@@ -830,20 +934,172 @@ pub mod greedy_mesh {
         p
     }
 
-    const KEY_VALID: u32 = 1 << 24;
+    // Smooth lighting inputs: the neighbouring sections and the opacity table (to know what occludes).
+    #[derive(Clone, Copy)]
+    pub struct AoContext<'a> {
+        pub nb: Neighbors<'a>,
+        pub props: &'a BlockProps,
+    }
+
+    // Per-corner shading of one face (CORNERS order): AO level 0 = open .. 3 = darkest, and light (sky << 4 | block).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Shade {
+        pub ao: [u8; 4],
+        pub light: [u8; 4],
+    }
+
+    impl Shade {
+        pub const fn flat(light: u8) -> Self {
+            Self { ao: [0; 4], light: [light; 4] }
+        }
+
+        // Same AO and light on all four corners: such faces can still be merged into big quads.
+        pub fn is_flat(&self) -> bool {
+            self.ao.iter().all(|&a| a == self.ao[0]) && self.light.iter().all(|&l| l == self.light[0])
+        }
+    }
+
+    // Does the block at section-local `p` (may lie one block outside) occlude? Positions outside on
+    // two or more axes (diagonal sections) are not available: they count as open.
+    fn solid_at(section: &Section, ctx: &AoContext<'_>, p: [i32; 3]) -> bool {
+        let size = SIZE as i32;
+        let outside = p.iter().filter(|&&v| !(0..size).contains(&v)).count();
+        match outside {
+            0 => ctx.props.is_opaque(section.get(p[0] as usize, p[1] as usize, p[2] as usize)),
+            1 => {
+                let face = if p[0] < 0 {
+                    Face::NegX
+                } else if p[0] >= size {
+                    Face::PosX
+                } else if p[1] < 0 {
+                    Face::NegY
+                } else if p[1] >= size {
+                    Face::PosY
+                } else if p[2] < 0 {
+                    Face::NegZ
+                } else {
+                    Face::PosZ
+                };
+                match ctx.nb.get(face) {
+                    Some(other) => {
+                        let q = p.map(|v| v.rem_euclid(size) as usize);
+                        ctx.props.is_opaque(other.get(q[0], q[1], q[2]))
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn light_at(light: &[u8], p: [i32; 3]) -> Option<u8> {
+        let size = SIZE as i32;
+        if p.iter().all(|&v| (0..size).contains(&v)) {
+            Some(light[index(p[0] as usize, p[1] as usize, p[2] as usize)])
+        } else {
+            None
+        }
+    }
+
+    // Classic vertex AO: two solid sides make the corner fully dark, otherwise count the solid ones.
+    const fn ao_level(side1: bool, side2: bool, corner: bool) -> u8 {
+        if side1 && side2 { 3 } else { side1 as u8 + side2 as u8 + corner as u8 }
+    }
+
+    // Smooth lighting + AO of the face of block (x, y, z): every corner looks at the 3 blocks around it
+    // (two sides and the diagonal) next to the cell in front of the face. Light is the average of the
+    // non-occluding ones (the corner is skipped when both sides are solid). `base_light` stands in for
+    // samples that lie outside the section.
+    pub fn face_shade(
+        section: &Section,
+        ctx: &AoContext<'_>,
+        light: Option<&[u8]>,
+        face: Face,
+        [x, y, z]: [usize; 3],
+        base_light: u8,
+    ) -> Shade {
+        let (n, ua, va) = axes(face);
+        let mut front = [x as i32, y as i32, z as i32];
+        front[n] += if is_positive(face) { 1 } else { -1 };
+        let mut shade = Shade::flat(base_light);
+        for (i, [cu, cv]) in CORNERS.iter().copied().enumerate() {
+            let du = if cu == 0 { -1 } else { 1 };
+            let dv = if cv == 0 { -1 } else { 1 };
+            let mut p1 = front;
+            p1[ua] += du;
+            let mut p2 = front;
+            p2[va] += dv;
+            let mut pc = p1;
+            pc[va] += dv;
+            let (s1, s2, c) = (solid_at(section, ctx, p1), solid_at(section, ctx, p2), solid_at(section, ctx, pc));
+            shade.ao[i] = ao_level(s1, s2, c);
+            if let Some(l) = light {
+                let samples = [(front, false), (p1, s1), (p2, s2), (pc, c || (s1 && s2))];
+                let (mut sky, mut blk, mut cnt) = (0u32, 0u32, 0u32);
+                for (p, solid) in samples {
+                    if solid {
+                        continue;
+                    }
+                    let v = light_at(l, p).unwrap_or(base_light);
+                    sky += (v >> 4) as u32;
+                    blk += (v & 15) as u32;
+                    cnt += 1;
+                }
+                if cnt > 0 {
+                    shade.light[i] = ((((sky + cnt / 2) / cnt) as u8) << 4) | (((blk + cnt / 2) / cnt) as u8);
+                }
+            }
+        }
+        shade
+    }
+
+    fn shade_of(
+        section: &Section,
+        ctx: Option<&AoContext<'_>>,
+        light: Option<&[u8]>,
+        face: Face,
+        pos: [usize; 3],
+        base: u8,
+    ) -> Shade {
+        match ctx {
+            Some(ctx) => face_shade(section, ctx, light, face, pos, base),
+            None => Shade::flat(base),
+        }
+    }
+
+    // Cell key: valid | solo | AO (4 x 2 bits) << 24 | light << 16 | block id. 0 = no face here (or already merged).
+    // `solo` cells (corners shaded differently) never merge: a merged quad would interpolate wrongly.
+    const KEY_VALID: u64 = 1 << 40;
+    const KEY_SOLO: u64 = 1 << 41;
+
+    fn pack_ao(ao: [u8; 4]) -> u64 {
+        (ao[0] | (ao[1] << 2) | (ao[2] << 4) | (ao[3] << 6)) as u64
+    }
 
     // Merges one 16x16 slice of one face direction.
-    fn mesh_slice(section: &Section, mask: &FaceMask, light: Option<&[u8]>, face: Face, d: usize, out: &mut Vec<Quad>) {
+    fn mesh_slice(
+        section: &Section,
+        mask: &FaceMask,
+        light: Option<&[u8]>,
+        ao: Option<&AoContext<'_>>,
+        face: Face,
+        d: usize,
+        out: &mut Vec<Quad>,
+    ) {
         let (n, ua, va) = axes(face);
-        // Cell key: valid flag | light << 16 | block id. 0 = no face here (or already merged).
-        let mut cells = [0u32; AREA];
+        let mut cells = [0u64; AREA];
+        let mut shades = [Shade::flat(0); AREA];
         let mut any = false;
         for v in 0..SIZE {
             for u in 0..SIZE {
                 let [x, y, z] = cell(n, ua, va, d, u, v);
                 if mask.faces_at(x, y, z) & face.bit() != 0 {
-                    let id = section.get(x, y, z) as u32;
-                    cells[v * SIZE + u] = KEY_VALID | ((face_light(light, face, x, y, z) as u32) << 16) | id;
+                    let id = section.get(x, y, z) as u64;
+                    let base = face_light(light, face, x, y, z);
+                    let shade = shade_of(section, ao, light, face, [x, y, z], base);
+                    let flag = if shade.is_flat() { KEY_VALID } else { KEY_VALID | KEY_SOLO };
+                    cells[v * SIZE + u] = flag | (pack_ao(shade.ao) << 24) | ((shade.light[0] as u64) << 16) | id;
+                    shades[v * SIZE + u] = shade;
                     any = true;
                 }
             }
@@ -859,19 +1115,21 @@ pub mod greedy_mesh {
                     u += 1;
                     continue;
                 }
-                let mut w = 1;
-                while u + w < SIZE && cells[v * SIZE + u + w] == key {
-                    w += 1;
-                }
-                let mut h = 1;
-                'grow: while v + h < SIZE {
-                    for k in 0..w {
-                        if cells[(v + h) * SIZE + u + k] != key {
-                            break 'grow;
-                        }
+                let (mut w, mut h) = (1usize, 1usize);
+                if key & KEY_SOLO == 0 {
+                    while u + w < SIZE && cells[v * SIZE + u + w] == key {
+                        w += 1;
                     }
-                    h += 1;
+                    'grow: while v + h < SIZE {
+                        for k in 0..w {
+                            if cells[(v + h) * SIZE + u + k] != key {
+                                break 'grow;
+                            }
+                        }
+                        h += 1;
+                    }
                 }
+                let shade = shades[v * SIZE + u];
                 for dv in 0..h {
                     for du in 0..w {
                         cells[(v + dv) * SIZE + u + du] = 0;
@@ -886,7 +1144,9 @@ pub mod greedy_mesh {
                     w: w as u8,
                     h: h as u8,
                     block: (key & 0xFFFF) as BlockId,
-                    light: ((key >> 16) & 0xFF) as u8,
+                    light: shade.light[0],
+                    ao: shade.ao,
+                    corner_light: shade.light,
                 });
                 u += w;
             }
@@ -895,13 +1155,24 @@ pub mod greedy_mesh {
 
     // Greedy meshing from an already computed face mask: 6 faces x 16 slices = 96 independent tasks.
     pub fn mesh_from_mask(section: &Section, mask: &FaceMask, light: Option<&[u8]>, execution: Execution) -> GreedyMesh {
+        mesh_from_mask_ao(section, mask, light, execution, None)
+    }
+
+    // v3: with `ao` the quads carry per-corner smooth light + AO (only equally shaded faces merge).
+    pub fn mesh_from_mask_ao(
+        section: &Section,
+        mask: &FaceMask,
+        light: Option<&[u8]>,
+        execution: Execution,
+        ao: Option<AoContext<'_>>,
+    ) -> GreedyMesh {
         if mask.is_empty() {
             return GreedyMesh::default();
         }
         let light = valid_light(light);
         let task = |t: usize| {
             let mut quads = Vec::new();
-            mesh_slice(section, mask, light, Face::ALL[t / SIZE], t % SIZE, &mut quads);
+            mesh_slice(section, mask, light, ao.as_ref(), Face::ALL[t / SIZE], t % SIZE, &mut quads);
             quads
         };
         let tasks = Face::ALL.len() * SIZE;
@@ -944,19 +1215,20 @@ pub mod greedy_mesh {
 // Compact vertex packing (one u64 per vertex instead of ~40 bytes of f32)
 // ---------------------------------------------------------------------------------------------
 pub mod vertex_pack {
-    use super::greedy_mesh::{quad_indices, GreedyMesh, Quad};
+    use super::greedy_mesh::{quad_indices_ao, GreedyMesh, Quad};
 
     // u64 layout (little endian; in the shader lo = bits 0..32, hi = bits 32..64):
     //   0..5 x   5..10 y   10..15 z      section-local position, 0..=16
     //   15..18 face   18..20 corner      Face as u8, quad corner 0..3
     //   20..25 u   25..30 v              texture repeat in blocks, 0..=16
     //   30..38 light                     sky << 4 | block
-    //   38..54 block id                  54..64 reserved (0)
+    //   38..54 block id                  54..56 ambient occlusion (0 open .. 3 darkest)
+    //   56..64 reserved (0)
     pub const STRIDE_BYTES: usize = 8;
     // What an unpacked vertex costs (pos 3 x f32, uv 2 x f32, normal 3 x f32, light f32, id u32 ...).
     pub const LEGACY_STRIDE_BYTES: usize = 40;
     // wgpu: VertexFormat::Uint32x2 at shader location 0.
-    pub const WGSL_UNPACK: &str = "struct PackedVertex { pos: vec3<f32>, face: u32, corner: u32, uv: vec2<f32>, light: u32, block: u32 };\n\
+    pub const WGSL_UNPACK: &str = "struct PackedVertex { pos: vec3<f32>, face: u32, corner: u32, uv: vec2<f32>, light: u32, block: u32, ao: u32 };\n\
 fn unpack_vertex(lo: u32, hi: u32) -> PackedVertex {\n\
     var v: PackedVertex;\n\
     v.pos = vec3<f32>(f32(lo & 31u), f32((lo >> 5u) & 31u), f32((lo >> 10u) & 31u));\n\
@@ -965,7 +1237,11 @@ fn unpack_vertex(lo: u32, hi: u32) -> PackedVertex {\n\
     v.uv = vec2<f32>(f32((lo >> 20u) & 31u), f32((lo >> 25u) & 31u));\n\
     v.light = ((lo >> 30u) & 3u) | ((hi & 63u) << 2u);\n\
     v.block = (hi >> 6u) & 65535u;\n\
+    v.ao = (hi >> 22u) & 3u;\n\
     return v;\n\
+}\n\
+fn ao_factor(ao: u32) -> f32 {\n\
+    return 1.0 - 0.18 * f32(ao);\n\
 }\n";
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -976,6 +1252,7 @@ fn unpack_vertex(lo: u32, hi: u32) -> PackedVertex {\n\
         pub uv: [u8; 2],
         pub light: u8,
         pub block: u16,
+        pub ao: u8,
     }
 
     const fn field(value: u64, bits: u32, shift: u32) -> u64 {
@@ -996,6 +1273,7 @@ fn unpack_vertex(lo: u32, hi: u32) -> PackedVertex {\n\
             | field(v.uv[1] as u64, 5, 25)
             | field(v.light as u64, 8, 30)
             | field(v.block as u64, 16, 38)
+            | field(v.ao as u64, 2, 54)
     }
 
     pub const fn unpack(bits: u64) -> Vertex {
@@ -1006,6 +1284,7 @@ fn unpack_vertex(lo: u32, hi: u32) -> PackedVertex {\n\
             uv: [take(bits, 5, 20) as u8, take(bits, 5, 25) as u8],
             light: take(bits, 8, 30) as u8,
             block: take(bits, 16, 38) as u16,
+            ao: take(bits, 2, 54) as u8,
         }
     }
 
@@ -1018,8 +1297,9 @@ fn unpack_vertex(lo: u32, hi: u32) -> PackedVertex {\n\
                 face: q.face as u8,
                 corner: i as u8,
                 uv: uvs[i],
-                light: q.light,
+                light: q.corner_light[i],
                 block: q.block,
+                ao: q.ao[i],
             });
         }
         out
@@ -1140,7 +1420,7 @@ fn unpack_vertex(lo: u32, hi: u32) -> PackedVertex {\n\
         for q in &mesh.quads {
             let base = vertices.len() as u32;
             vertices.extend_from_slice(&pack_quad(q));
-            indices.extend_from_slice(&quad_indices(q.face, base));
+            indices.extend_from_slice(&quad_indices_ao(q.face, base, q.ao));
         }
         let indices = if vertices.len() <= 65536 {
             Indices::U16(indices.iter().map(|&i| i as u16).collect())
@@ -1306,13 +1586,434 @@ pub mod mesh_cache {
 }
 
 // ---------------------------------------------------------------------------------------------
+// v3: distance LOD (far sections are meshed on a coarser grid)
+// ---------------------------------------------------------------------------------------------
+pub mod lod_mesher {
+    use super::greedy_mesh::{axes, face_light, is_positive, GreedyMesh, Quad};
+    use super::section::{BlockId, BlockProps, Face, Neighbors, Section, AIR, SIZE, VOLUME};
+
+    // Level 1 = 2x2x2 blocks per cell, 2 = 4x4x4, 3 = 8x8x8. Level 0 is the normal mesher.
+    pub const MAX_LEVEL: u8 = 3;
+
+    // Section distance -> level. `lod_distance` (in sections) is the player's option: inside it the
+    // section is full detail, every further `lod_distance` sections the grid gets one level coarser.
+    pub fn level_for(distance: f32, lod_distance: u32) -> u8 {
+        let step = lod_distance.max(1) as f32;
+        if distance < step { 0 } else { ((distance / step) as u8).min(MAX_LEVEL) }
+    }
+
+    const FILLED: u32 = 1 << 17;
+    const OPAQUE: u32 = 1 << 16;
+
+    // The block standing for the f*f*f blocks of one coarse cell: the most common non-air block, and the
+    // cell counts as filled when at least half of its blocks are not air. 0 = empty.
+    fn coarse_cell(section: &Section, props: &BlockProps, f: usize, c: [usize; 3]) -> u32 {
+        let mut tally: Vec<(BlockId, u16)> = Vec::with_capacity(4);
+        let mut filled = 0usize;
+        for y in 0..f {
+            for z in 0..f {
+                for x in 0..f {
+                    let id = section.get(c[0] * f + x, c[1] * f + y, c[2] * f + z);
+                    if id == AIR {
+                        continue;
+                    }
+                    filled += 1;
+                    match tally.iter_mut().find(|e| e.0 == id) {
+                        Some(e) => e.1 += 1,
+                        None => tally.push((id, 1)),
+                    }
+                }
+            }
+        }
+        if filled * 2 < f * f * f {
+            return 0;
+        }
+        let Some((id, _)) = tally.iter().copied().max_by_key(|&(id, n)| (n, id)) else {
+            return 0;
+        };
+        let opaque = if props.is_opaque(id) { OPAQUE } else { 0 };
+        FILLED | opaque | id as u32
+    }
+
+    // Does `other` (the cell in front of `cell`'s face) hide that face?
+    fn hides(other: u32, cell: u32, props: &BlockProps) -> bool {
+        if other & FILLED == 0 {
+            return false;
+        }
+        let id = (other & 0xFFFF) as BlockId;
+        other & OPAQUE != 0 || (id == (cell & 0xFFFF) as BlockId && props.hides_same(id))
+    }
+
+    // Greedy-meshes the coarse grid of `section`. Quads are expressed in block units, so the vertex
+    // packing, the shader and the batcher need no changes. No AO here (it is invisible at distance).
+    // `source_faces` is left 0: the caller knows the full-detail face count.
+    pub fn mesh_section(
+        section: &Section,
+        nb: &Neighbors<'_>,
+        props: &BlockProps,
+        light: Option<&[u8]>,
+        level: u8,
+    ) -> GreedyMesh {
+        let level = level.clamp(1, MAX_LEVEL);
+        let f = 1usize << level;
+        let n = SIZE / f;
+        let at = |x: usize, y: usize, z: usize| (y * n + z) * n + x;
+        let light = light.filter(|l| l.len() == VOLUME);
+
+        let mut grid = vec![0u32; n * n * n];
+        for y in 0..n {
+            for z in 0..n {
+                for x in 0..n {
+                    grid[at(x, y, z)] = coarse_cell(section, props, f, [x, y, z]);
+                }
+            }
+        }
+
+        // The cell just outside the face: inside the grid, or in the neighbouring section (None = unknown).
+        let beyond = |face: Face, p: [i32; 3]| -> Option<u32> {
+            let ni = n as i32;
+            if p.iter().all(|&v| (0..ni).contains(&v)) {
+                return Some(grid[at(p[0] as usize, p[1] as usize, p[2] as usize)]);
+            }
+            let other = nb.get(face)?;
+            let q = p.map(|v| v.rem_euclid(ni) as usize);
+            Some(coarse_cell(other, props, f, q))
+        };
+
+        let mut quads: Vec<Quad> = Vec::new();
+        for face in Face::ALL {
+            let (ax, ua, va) = axes(face);
+            let step: i32 = if is_positive(face) { 1 } else { -1 };
+            for d in 0..n {
+                let mut cells = vec![0u32; n * n];
+                let mut any = false;
+                for v in 0..n {
+                    for u in 0..n {
+                        let mut c = [0usize; 3];
+                        c[ax] = d;
+                        c[ua] = u;
+                        c[va] = v;
+                        let cell = grid[at(c[0], c[1], c[2])];
+                        if cell & FILLED == 0 {
+                            continue;
+                        }
+                        let mut p = [c[0] as i32, c[1] as i32, c[2] as i32];
+                        p[ax] += step;
+                        if beyond(face, p).is_some_and(|other| hides(other, cell, props)) {
+                            continue;
+                        }
+                        // Light of the block in front of the cell's face.
+                        let mut o = [c[0] * f, c[1] * f, c[2] * f];
+                        if is_positive(face) {
+                            o[ax] += f - 1;
+                        }
+                        let l = light.map_or(0, |l| face_light(Some(l), face, o[0], o[1], o[2]));
+                        cells[v * n + u] = cell | ((l as u32) << 18);
+                        any = true;
+                    }
+                }
+                if !any {
+                    continue;
+                }
+                for v in 0..n {
+                    let mut u = 0;
+                    while u < n {
+                        let key = cells[v * n + u];
+                        if key == 0 {
+                            u += 1;
+                            continue;
+                        }
+                        let mut w = 1;
+                        while u + w < n && cells[v * n + u + w] == key {
+                            w += 1;
+                        }
+                        let mut h = 1;
+                        'grow: while v + h < n {
+                            for k in 0..w {
+                                if cells[(v + h) * n + u + k] != key {
+                                    break 'grow;
+                                }
+                            }
+                            h += 1;
+                        }
+                        for dv in 0..h {
+                            for du in 0..w {
+                                cells[(v + dv) * n + u + du] = 0;
+                            }
+                        }
+                        // The quad's anchor block: for a +side face the block row touching the plane.
+                        let mut o = [0usize; 3];
+                        o[ax] = d * f;
+                        o[ua] = u * f;
+                        o[va] = v * f;
+                        if is_positive(face) {
+                            o[ax] += f - 1;
+                        }
+                        let light = ((key >> 18) & 0xFF) as u8;
+                        quads.push(Quad {
+                            x: o[0] as u8,
+                            y: o[1] as u8,
+                            z: o[2] as u8,
+                            face,
+                            w: (w * f) as u8,
+                            h: (h * f) as u8,
+                            block: (key & 0xFFFF) as BlockId,
+                            light,
+                            ao: [0; 4],
+                            corner_light: [light; 4],
+                        });
+                        u += w;
+                    }
+                }
+            }
+        }
+        GreedyMesh { quads, source_faces: 0 }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// v3: draw batching (Opaque / Translucent split + indirect draw commands)
+// ---------------------------------------------------------------------------------------------
+pub mod draw_batcher {
+    use super::section::BlockProps;
+    use super::vertex_pack::{self, Indices, PackedMesh};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Material {
+        Opaque,
+        Translucent,
+    }
+
+    // Same layout as wgpu's `DrawIndexedIndirectArgs` (5 x 4 bytes, little endian).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[repr(C)]
+    pub struct DrawIndexedIndirect {
+        pub index_count: u32,
+        pub instance_count: u32,
+        pub first_index: u32,
+        pub base_vertex: i32,
+        // Used as the draw's id: index into `MaterialBatch::origins` (`@builtin(instance_index)`).
+        pub first_instance: u32,
+    }
+
+    pub const COMMAND_STRIDE: usize = 20;
+
+    impl DrawIndexedIndirect {
+        pub fn to_bytes(&self) -> [u8; COMMAND_STRIDE] {
+            let mut out = [0u8; COMMAND_STRIDE];
+            out[0..4].copy_from_slice(&self.index_count.to_le_bytes());
+            out[4..8].copy_from_slice(&self.instance_count.to_le_bytes());
+            out[8..12].copy_from_slice(&self.first_index.to_le_bytes());
+            out[12..16].copy_from_slice(&self.base_vertex.to_le_bytes());
+            out[16..20].copy_from_slice(&self.first_instance.to_le_bytes());
+            out
+        }
+    }
+
+    pub fn material_of(props: &BlockProps, block: u16) -> Material {
+        if props.is_opaque(block) { Material::Opaque } else { Material::Translucent }
+    }
+
+    // One section's mesh split by material (blocks keep their quads; 4 vertices + 6 indices per quad).
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct MaterialMesh {
+        pub opaque: PackedMesh,
+        pub translucent: PackedMesh,
+    }
+
+    impl MaterialMesh {
+        pub fn get(&self, material: Material) -> &PackedMesh {
+            match material {
+                Material::Opaque => &self.opaque,
+                Material::Translucent => &self.translucent,
+            }
+        }
+    }
+
+    fn finish(vertices: Vec<u64>, indices: Vec<u32>) -> PackedMesh {
+        let indices = if vertices.len() <= 65536 {
+            Indices::U16(indices.iter().map(|&i| i as u16).collect())
+        } else {
+            Indices::U32(indices)
+        };
+        PackedMesh { vertices, indices }
+    }
+
+    // Splits a packed mesh (as `pack_mesh` makes it) into its opaque and translucent quads.
+    // Do it once when the mesh is uploaded, not every frame.
+    pub fn split_material(mesh: &PackedMesh, props: &BlockProps) -> MaterialMesh {
+        let src: Vec<u32> = match &mesh.indices {
+            Indices::U16(v) => v.iter().map(|&i| i as u32).collect(),
+            Indices::U32(v) => v.clone(),
+        };
+        let mut parts: [(Vec<u64>, Vec<u32>); 2] = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
+        for (q, quad) in mesh.vertices.chunks_exact(4).enumerate() {
+            let Some(idx) = src.get(q * 6..q * 6 + 6) else {
+                break;
+            };
+            let block = vertex_pack::unpack(quad[0]).block;
+            let target = match material_of(props, block) {
+                Material::Opaque => 0,
+                Material::Translucent => 1,
+            };
+            let (vertices, indices) = &mut parts[target];
+            let base = vertices.len() as u32;
+            vertices.extend_from_slice(quad);
+            indices.extend(idx.iter().map(|&i| i.saturating_sub(q as u32 * 4) + base));
+        }
+        let [(ov, oi), (tv, ti)] = parts;
+        MaterialMesh { opaque: finish(ov, oi), translucent: finish(tv, ti) }
+    }
+
+    // Everything of one material in ONE vertex buffer, ONE index buffer and ONE command buffer:
+    //   pass.set_vertex_buffer(0, vertices); pass.set_index_buffer(indices, format);
+    //   pass.multi_draw_indexed_indirect(&commands, 0, commands.len())   // Features::MULTI_DRAW_INDIRECT
+    // (first_instance != 0 needs Features::INDIRECT_FIRST_INSTANCE; without these features loop over
+    // `commands` with draw_indexed_indirect: the data is identical, only the call count differs.)
+    // The shader adds `origins[instance_index].xyz` (camera-relative section origin) to the unpacked position.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct MaterialBatch {
+        pub vertices: Vec<u64>,
+        pub indices: Indices,
+        pub commands: Vec<DrawIndexedIndirect>,
+        // vec4 per draw (w = 0) so it can sit in a storage buffer as array<vec4<f32>>.
+        pub origins: Vec<[f32; 4]>,
+    }
+
+    impl MaterialBatch {
+        pub fn is_empty(&self) -> bool {
+            self.commands.is_empty()
+        }
+
+        pub fn triangle_count(&self) -> u64 {
+            self.commands.iter().map(|c| c.index_count as u64 / 3).sum()
+        }
+
+        pub fn vertex_bytes(&self) -> Vec<u8> {
+            self.vertices.iter().flat_map(|v| v.to_le_bytes()).collect()
+        }
+
+        pub fn index_bytes(&self) -> Vec<u8> {
+            match &self.indices {
+                Indices::U16(v) => v.iter().flat_map(|i| i.to_le_bytes()).collect(),
+                Indices::U32(v) => v.iter().flat_map(|i| i.to_le_bytes()).collect(),
+            }
+        }
+
+        // Bytes of the indirect buffer (wgpu::BufferUsages::INDIRECT).
+        pub fn command_bytes(&self) -> Vec<u8> {
+            self.commands.iter().flat_map(|c| c.to_bytes()).collect()
+        }
+
+        pub fn origin_bytes(&self) -> Vec<u8> {
+            self.origins.iter().flatten().flat_map(|f| f.to_le_bytes()).collect()
+        }
+    }
+
+    struct Item<'a> {
+        pos: [i32; 3],
+        dist2: f64,
+        mesh: &'a PackedMesh,
+    }
+
+    fn assemble(camera: [f64; 3], items: &[Item<'_>]) -> MaterialBatch {
+        // base_vertex makes 16-bit indices work for the merged buffer; one 32-bit mesh forces 32-bit for all.
+        let all_u16 = items.iter().all(|i| i.mesh.indices.is_u16());
+        let mut batch = MaterialBatch::default();
+        let mut idx16: Vec<u16> = Vec::new();
+        let mut idx32: Vec<u32> = Vec::new();
+        for item in items {
+            let mesh = item.mesh;
+            if mesh.is_empty() || mesh.indices.is_empty() {
+                continue;
+            }
+            let first_index = (if all_u16 { idx16.len() } else { idx32.len() }) as u32;
+            match &mesh.indices {
+                Indices::U16(v) if all_u16 => idx16.extend_from_slice(v),
+                Indices::U16(v) => idx32.extend(v.iter().map(|&i| i as u32)),
+                Indices::U32(v) => idx32.extend_from_slice(v),
+            }
+            let [ox, oy, oz] = vertex_pack::section_offset(item.pos, camera);
+            batch.commands.push(DrawIndexedIndirect {
+                index_count: mesh.index_count(),
+                instance_count: 1,
+                first_index,
+                base_vertex: batch.vertices.len() as i32,
+                first_instance: batch.origins.len() as u32,
+            });
+            batch.origins.push([ox, oy, oz, 0.0]);
+            batch.vertices.extend_from_slice(&mesh.vertices);
+        }
+        batch.indices = if all_u16 { Indices::U16(idx16) } else { Indices::U32(idx32) };
+        batch
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct BatchPlan {
+        pub opaque: MaterialBatch,
+        pub translucent: MaterialBatch,
+        // Batching option on: one multi-draw per material. Off: one draw per section and material.
+        pub batched: bool,
+        pub draw_calls_unbatched: u32,
+        pub draw_calls: u32,
+    }
+
+    impl BatchPlan {
+        pub fn draw_calls_saved(&self) -> u32 {
+            self.draw_calls_unbatched.saturating_sub(self.draw_calls)
+        }
+    }
+
+    // Collects the visible sections of a frame. Opaque draws go front to back (early depth rejection),
+    // translucent ones back to front (correct blending).
+    pub struct DrawBatcher<'a> {
+        camera: [f64; 3],
+        opaque: Vec<Item<'a>>,
+        translucent: Vec<Item<'a>>,
+    }
+
+    impl<'a> DrawBatcher<'a> {
+        pub fn new(camera: [f64; 3]) -> Self {
+            Self { camera, opaque: Vec::new(), translucent: Vec::new() }
+        }
+
+        pub fn add(&mut self, pos: [i32; 3], mesh: &'a MaterialMesh) {
+            let center = |a: usize| pos[a] as f64 * 16.0 + 8.0 - self.camera[a];
+            let dist2 = center(0) * center(0) + center(1) * center(1) + center(2) * center(2);
+            if !mesh.opaque.is_empty() {
+                self.opaque.push(Item { pos, dist2, mesh: &mesh.opaque });
+            }
+            if !mesh.translucent.is_empty() {
+                self.translucent.push(Item { pos, dist2, mesh: &mesh.translucent });
+            }
+        }
+
+        pub fn build(mut self, batched: bool) -> BatchPlan {
+            self.opaque.sort_by(|a, b| a.dist2.total_cmp(&b.dist2).then(a.pos.cmp(&b.pos)));
+            self.translucent.sort_by(|a, b| b.dist2.total_cmp(&a.dist2).then(a.pos.cmp(&b.pos)));
+            let opaque = assemble(self.camera, &self.opaque);
+            let translucent = assemble(self.camera, &self.translucent);
+            let unbatched = (opaque.commands.len() + translucent.commands.len()) as u32;
+            let calls = if batched {
+                (!opaque.is_empty()) as u32 + (!translucent.is_empty()) as u32
+            } else {
+                unbatched
+            };
+            BatchPlan { opaque, translucent, batched, draw_calls_unbatched: unbatched, draw_calls: calls }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Engine facade: what the mesher and the camera code call
 // ---------------------------------------------------------------------------------------------
 pub mod engine {
     use super::config;
+    use super::draw_batcher::{self, BatchPlan, DrawBatcher, MaterialMesh};
     use super::face_cull::{self, Execution, FaceMask, SectionJob};
     use super::frustum::{self, CullParams, Frustum};
     use super::greedy_mesh::{self, GreedyMesh, MeshJob};
+    use super::lod_mesher;
     use super::mesh_cache::{self, MeshCache};
     use super::section::BlockProps;
     use super::stats;
@@ -1409,24 +2110,50 @@ pub mod engine {
         possible: u32,
         visible: u32,
         quads: u32,
+        lod: bool,
     }
 
-    fn mesh_one(job: &MeshJob<'_>, props: &BlockProps, greedy: bool, cull: bool, exec: Execution) -> Built {
+    // The LOD level this job is meshed at (0 when the option is off).
+    fn effective_lod(job: &MeshJob<'_>) -> u8 {
+        if config::enabled(config::DISTANCE_LOD) { job.lod.min(lod_mesher::MAX_LEVEL) } else { 0 }
+    }
+
+    // LOD level for a section at `section` seen from the camera's section (honours the options).
+    pub fn lod_level(section: [i32; 3], camera_section: [i32; 3]) -> u8 {
+        if !config::enabled(config::DISTANCE_LOD) {
+            return 0;
+        }
+        let d = [0usize, 1, 2].map(|a| (section[a] - camera_section[a]) as f32);
+        let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        lod_mesher::level_for(distance, config::lod_distance() as u32)
+    }
+
+    fn mesh_one(job: &MeshJob<'_>, props: &BlockProps, greedy: bool, cull: bool, smooth: bool, exec: Execution) -> Built {
         let mask = if cull {
             face_cull::compute_mask(job.section, &job.neighbors, props, exec)
         } else {
             FaceMask::all_visible(job.section)
         };
-        let mesh = if greedy {
-            greedy_mesh::mesh_from_mask(job.section, &mask, job.light, exec)
+        let lod = effective_lod(job);
+        let mesh = if lod > 0 {
+            // Far section: coarse grid, no AO. `source_faces` keeps the full-detail count for the HUD.
+            let mut coarse = lod_mesher::mesh_section(job.section, &job.neighbors, props, job.light, lod);
+            coarse.source_faces = mask.visible_faces;
+            coarse
         } else {
-            GreedyMesh::from_faces(&mask, job.section, job.light)
+            let ao = smooth.then(|| greedy_mesh::AoContext { nb: job.neighbors, props });
+            if greedy {
+                greedy_mesh::mesh_from_mask_ao(job.section, &mask, job.light, exec, ao)
+            } else {
+                GreedyMesh::from_faces_ao(&mask, job.section, job.light, ao)
+            }
         };
         Built {
             mesh: vertex_pack::pack_mesh(&mesh),
             possible: mask.possible_faces(),
             visible: mask.visible_faces,
             quads: mesh.quad_count(),
+            lod: lod > 0,
         }
     }
 
@@ -1439,7 +2166,11 @@ pub mod engine {
         let cull = config::enabled(config::FACE_CULLING);
         let parallel = config::enabled(config::PARALLEL);
         let caching = config::enabled(config::MESH_CACHING);
-        let mode = (greedy as u8) | ((cull as u8) << 1);
+        let smooth = config::enabled(config::SMOOTH_LIGHTING);
+        // Cache key part: everything that changes the mesh of a section (the LOD level is per section).
+        let mode_of = |job: &MeshJob<'_>| -> u8 {
+            (greedy as u8) | ((cull as u8) << 1) | ((smooth as u8) << 2) | (effective_lod(job) << 3)
+        };
 
         let mut out: Vec<Option<Arc<PackedMesh>>> = vec![None; jobs.len()];
         let mut versions: Vec<u64> = Vec::new();
@@ -1454,7 +2185,7 @@ pub mod engine {
             };
             let mut cache = lock_cache();
             for (i, job) in jobs.iter().enumerate() {
-                match cache.get(job.pos, versions[i], mode) {
+                match cache.get(job.pos, versions[i], mode_of(job)) {
                     Some(mesh) => out[i] = Some(mesh),
                     None => missing.push(i),
                 }
@@ -1471,26 +2202,27 @@ pub mod engine {
             run(|| {
                 missing
                     .par_iter()
-                    .map(|&i| mesh_one(&jobs[i], props, greedy, cull, Execution::Sequential))
+                    .map(|&i| mesh_one(&jobs[i], props, greedy, cull, smooth, Execution::Sequential))
                     .collect()
             })
         } else {
             missing
                 .iter()
-                .map(|&i| mesh_one(&jobs[i], props, greedy, cull, Execution::Sequential))
+                .map(|&i| mesh_one(&jobs[i], props, greedy, cull, smooth, Execution::Sequential))
                 .collect()
         };
 
-        let (mut possible, mut visible, mut quads) = (0u64, 0u64, 0u64);
+        let (mut possible, mut visible, mut quads, mut lod_sections) = (0u64, 0u64, 0u64, 0u64);
         {
             let mut cache = if caching { Some(lock_cache()) } else { None };
             for (&i, b) in missing.iter().zip(built) {
                 possible += b.possible as u64;
                 visible += b.visible as u64;
                 quads += b.quads as u64;
+                lod_sections += b.lod as u64;
                 let mesh = Arc::new(b.mesh);
                 if let Some(cache) = cache.as_mut() {
-                    cache.insert(jobs[i].pos, versions[i], mode, Arc::clone(&mesh));
+                    cache.insert(jobs[i].pos, versions[i], mode_of(&jobs[i]), Arc::clone(&mesh));
                 }
                 out[i] = Some(mesh);
             }
@@ -1498,10 +2230,33 @@ pub mod engine {
 
         stats::record_faces(possible, possible.saturating_sub(visible));
         stats::record_quads(visible, quads);
+        stats::record_polygons(possible * 2, quads * 2);
+        stats::record_lod(lod_sections);
         if caching {
             stats::record_cache((jobs.len() - missing.len()) as u64, missing.len() as u64);
         }
         out.into_iter().map(|m| m.unwrap_or_default()).collect()
+    }
+
+    // v3: one frame's draw plan. Splits every mesh by material (do it once per upload in real code),
+    // sorts opaque front-to-back / translucent back-to-front and builds the indirect draw buffers.
+    // With the Draw batching option OFF the plan holds the same commands but `draw_calls` counts one
+    // call per section and material, so the HUD shows what batching saves.
+    pub fn plan_draws(camera: [f64; 3], meshes: &[([i32; 3], Arc<PackedMesh>)], props: &BlockProps) -> BatchPlan {
+        let batched = config::enabled(config::DRAW_BATCHING);
+        let split = |(_, mesh): &([i32; 3], Arc<PackedMesh>)| draw_batcher::split_material(mesh, props);
+        let parts: Vec<MaterialMesh> = if config::enabled(config::PARALLEL) {
+            run(|| meshes.par_iter().map(split).collect())
+        } else {
+            meshes.iter().map(split).collect()
+        };
+        let mut batcher = DrawBatcher::new(camera);
+        for ((pos, _), part) in meshes.iter().zip(&parts) {
+            batcher.add(*pos, part);
+        }
+        let plan = batcher.build(batched);
+        stats::record_draws(plan.draw_calls_unbatched as u64, plan.draw_calls as u64);
+        plan
     }
 }
 
@@ -1516,8 +2271,19 @@ pub fn on_frame(elapsed: Duration, read: impl Fn(&str) -> Option<String>) {
     stats::roll();
 }
 
+// One ON/OFF button per toggle, then the LOD distance button (it cycles through config::LOD_CHOICES).
 pub fn settings_buttons() -> Vec<String> {
-    (0..config::TOGGLES.len()).map(config::label).collect()
+    let mut buttons: Vec<String> = (0..config::TOGGLES.len()).map(config::label).collect();
+    buttons.push(config::lod_label());
+    buttons
+}
+
+// A click on any settings button: the (key, value) to keep in the game's settings.
+pub fn flip_any(button: usize) -> Option<(&'static str, &'static str)> {
+    if button < config::TOGGLES.len() {
+        return flip(button).map(|(key, on)| (key, config::stored(on)));
+    }
+    (button == config::TOGGLES.len()).then(|| (config::LOD_KEY, config::cycle_lod_distance()))
 }
 
 // A click on settings button `button`: flips the option; returns the (key, new value) to keep.
@@ -1570,7 +2336,30 @@ pub fn hud_lines(fps: f32) -> Vec<String> {
             stats::percent(s.cache_hits, s.cache_hits + s.cache_misses),
             engine::cache_len()
         ),
+        format!(
+            "Smooth light: {} | LOD: {} ({} ch) | Batch: {}",
+            on_off(config::SMOOTH_LIGHTING),
+            on_off(config::DISTANCE_LOD),
+            config::lod_distance(),
+            on_off(config::DRAW_BATCHING)
+        ),
+        format!(
+            "Polygons saved: {:.0}% ({} -> {} tris)",
+            stats::percent(s.tris_baseline.saturating_sub(s.tris_drawn), s.tris_baseline),
+            s.tris_baseline,
+            s.tris_drawn
+        ),
+        format!(
+            "Draw calls: {} (-{:.0}%), LOD sections: {}",
+            s.draws,
+            stats::percent(s.draws_unbatched.saturating_sub(s.draws), s.draws_unbatched),
+            s.lod_sections
+        ),
     ]
+}
+
+fn on_off(option: usize) -> &'static str {
+    if config::enabled(option) { "ON" } else { "OFF" }
 }
 
 #[cfg(test)]
@@ -1858,7 +2647,7 @@ mod tests {
 
     #[test]
     fn quad_geometry_faces_outwards() {
-        let q = greedy_mesh::Quad { x: 3, y: 4, z: 5, face: Face::PosY, w: 2, h: 3, block: 1, light: 0 };
+        let q = greedy_mesh::Quad { x: 3, y: 4, z: 5, face: Face::PosY, w: 2, h: 3, block: 1, light: 0, ao: [0; 4], corner_light: [0; 4] };
         let c = q.corners();
         // The +Y face lies on the block's top line, spans 2 along Z (u) and 3 along X (v).
         assert!(c.iter().all(|p| p[1] == 5));
@@ -1871,7 +2660,7 @@ mod tests {
 
     #[test]
     fn vertex_pack_round_trips() {
-        let v = vertex_pack::Vertex { pos: [16, 0, 7], face: 5, corner: 3, uv: [16, 9], light: 0xAB, block: 0xBEEF };
+        let v = vertex_pack::Vertex { pos: [16, 0, 7], face: 5, corner: 3, uv: [16, 9], light: 0xAB, block: 0xBEEF, ao: 2 };
         assert_eq!(vertex_pack::unpack(vertex_pack::pack(v)), v);
         let packed = vertex_pack::pack_compact([16, 2, 9], 4, 1, 0xC3);
         assert_eq!(vertex_pack::unpack_compact(packed), ([16, 2, 9], 4, 1, 0xC3));
@@ -1943,6 +2732,150 @@ mod tests {
         assert_eq!(visible_sections(&f, &[[0, 0, -4], [0, 0, 4], [100, 0, -4]], &params, false), vec![true, false, false]);
     }
 
+
+    #[test]
+    fn vertex_ao_counts_the_three_neighbours_of_each_corner() {
+        let mut s = Section::empty();
+        for x in 0..16 {
+            for z in 0..16 {
+                s.set(x, 0, z, STONE);
+            }
+        }
+        s.set(8, 1, 8, STONE);
+        let p = props();
+        let ctx = greedy_mesh::AoContext { nb: Neighbors::default(), props: &p };
+        let shade = greedy_mesh::face_shade(&s, &ctx, None, Face::PosY, [7, 0, 8], 0);
+        assert_eq!(shade.ao, [0, 0, 1, 1]);
+        // Two solid sides darken the corner completely.
+        s.set(7, 1, 9, STONE);
+        let shade = greedy_mesh::face_shade(&s, &ctx, None, Face::PosY, [7, 0, 8], 0);
+        assert_eq!(shade.ao, [0, 1, 3, 1]);
+        // Far from the pillar nothing is shaded.
+        let open = greedy_mesh::face_shade(&s, &ctx, None, Face::PosY, [2, 0, 2], 0);
+        assert!(open.is_flat());
+    }
+
+    #[test]
+    fn smooth_lighting_averages_light_and_splits_only_shaded_cells() {
+        let mut s = Section::empty();
+        for x in 0..16 {
+            for z in 0..16 {
+                s.set(x, 0, z, STONE);
+            }
+        }
+        s.set(8, 1, 8, STONE);
+        let p = props();
+        let mask = seq(&s, &Neighbors::default());
+        let flat = greedy_mesh::mesh_from_mask(&s, &mask, None, Execution::Sequential);
+        let ctx = greedy_mesh::AoContext { nb: Neighbors::default(), props: &p };
+        let smooth = greedy_mesh::mesh_from_mask_ao(&s, &mask, None, Execution::Sequential, Some(ctx));
+        assert!(smooth.quad_count() > flat.quad_count());
+        let packed = vertex_pack::pack_mesh(&smooth);
+        assert!(packed.vertices.iter().any(|&v| vertex_pack::unpack(v).ao > 0));
+        assert_eq!(packed.vertex_count(), smooth.vertex_count());
+        // The covered area stays the same: only the split changes.
+        assert_eq!(
+            flat.quads.iter().map(|q| q.area()).sum::<u32>(),
+            smooth.quads.iter().map(|q| q.area()).sum::<u32>()
+        );
+        // Light: a dark and a bright cell next to the face's front cell average out.
+        let mut light = vec![0xF0u8; VOLUME];
+        light[index(7, 1, 8)] = 0x00;
+        let shade = greedy_mesh::face_shade(&s, &ctx, Some(&light), Face::PosY, [7, 0, 8], 0xF0);
+        assert!(shade.light.iter().any(|&l| l != 0xF0));
+        assert!(shade.light.iter().all(|&l| l >> 4 <= 15));
+    }
+
+    #[test]
+    fn ao_diagonal_flip_keeps_triangles_valid() {
+        assert_eq!(greedy_mesh::quad_indices_ao(Face::PosY, 4, [0; 4]), greedy_mesh::quad_indices(Face::PosY, 4));
+        assert_eq!(greedy_mesh::quad_indices_ao(Face::PosY, 0, [3, 0, 0, 0]), [1, 2, 3, 1, 3, 0]);
+        assert_eq!(greedy_mesh::quad_indices_ao(Face::NegY, 0, [3, 0, 0, 0]), [1, 3, 2, 1, 0, 3]);
+    }
+
+    #[test]
+    fn lod_levels_follow_the_distance() {
+        assert_eq!(lod_mesher::level_for(3.0, 8), 0);
+        assert_eq!(lod_mesher::level_for(8.0, 8), 1);
+        assert_eq!(lod_mesher::level_for(17.0, 8), 2);
+        assert_eq!(lod_mesher::level_for(200.0, 8), lod_mesher::MAX_LEVEL);
+    }
+
+    #[test]
+    fn lod_merges_a_cube_and_reduces_noise() {
+        let p = props();
+        let cube = Section::filled(STONE);
+        for level in 1..=3 {
+            let mesh = lod_mesher::mesh_section(&cube, &Neighbors::default(), &p, None, level);
+            assert_eq!(mesh.quad_count(), 6, "level {level}");
+            assert!(mesh.quads.iter().all(|q| q.area() == 256));
+            assert!(mesh.quads.iter().all(|q| q.corners().iter().all(|c| c.iter().all(|&v| v <= 16))));
+        }
+        // A solid neighbour hides the shared side.
+        let solid = Section::filled(STONE);
+        let nb = Neighbors::default().with(Face::PosX, &solid);
+        assert_eq!(lod_mesher::mesh_section(&cube, &nb, &p, None, 2).quad_count(), 5);
+        let noisy = noisy_section(7);
+        let mask = seq(&noisy, &Neighbors::default());
+        let full = greedy_mesh::mesh_from_mask(&noisy, &mask, None, Execution::Sequential);
+        let coarse = lod_mesher::mesh_section(&noisy, &Neighbors::default(), &p, None, 2);
+        assert!(coarse.quad_count() < full.quad_count());
+        // Same packing / shader path as the full detail mesh.
+        assert_eq!(vertex_pack::pack_mesh(&coarse).vertex_count(), coarse.vertex_count());
+    }
+
+    #[test]
+    fn batcher_splits_materials_and_builds_indirect_commands() {
+        let p = props();
+        let mut s = Section::empty();
+        s.set(1, 1, 1, STONE);
+        s.set(5, 5, 5, GLASS);
+        let mask = seq(&s, &Neighbors::default());
+        let mesh = vertex_pack::pack_mesh(&greedy_mesh::mesh_from_mask(&s, &mask, None, Execution::Sequential));
+        let split = draw_batcher::split_material(&mesh, &p);
+        assert_eq!(split.opaque.vertex_count(), 24);
+        assert_eq!(split.translucent.vertex_count(), 24);
+        assert_eq!(split.opaque.vertex_count() + split.translucent.vertex_count(), mesh.vertex_count());
+        assert!(split.opaque.indices.is_u16());
+
+        let mut batcher = draw_batcher::DrawBatcher::new([0.0, 0.0, 0.0]);
+        batcher.add([5, 0, 0], &split);
+        batcher.add([1, 0, 0], &split);
+        let plan = batcher.build(true);
+        assert_eq!(plan.opaque.commands.len(), 2);
+        assert_eq!(plan.draw_calls_unbatched, 4);
+        assert_eq!(plan.draw_calls, 2);
+        assert_eq!(plan.draw_calls_saved(), 2);
+        // Opaque: nearest first. Translucent: farthest first.
+        assert_eq!(plan.opaque.origins[0][0], 16.0);
+        assert_eq!(plan.translucent.origins[0][0], 80.0);
+        let second = plan.opaque.commands[1];
+        assert_eq!((second.first_index, second.base_vertex, second.first_instance), (36, 24, 1));
+        assert_eq!(plan.opaque.vertices.len(), 48);
+        assert_eq!(plan.opaque.command_bytes().len(), 2 * draw_batcher::COMMAND_STRIDE);
+        assert_eq!(plan.opaque.index_bytes().len(), 72 * 2);
+        assert_eq!(plan.opaque.origin_bytes().len(), 2 * 16);
+        assert_eq!(plan.opaque.triangle_count(), 24);
+        let unbatched = {
+            let mut b = draw_batcher::DrawBatcher::new([0.0; 3]);
+            b.add([0, 0, 0], &split);
+            b.build(false)
+        };
+        assert_eq!(unbatched.draw_calls, 2);
+    }
+
+    #[test]
+    fn v3_options_defaults_and_buttons() {
+        assert_eq!(config::TOGGLES.len(), 9);
+        assert_eq!(config::TOGGLES[config::SMOOTH_LIGHTING].0, "smooth_lighting");
+        assert_eq!(config::TOGGLES[config::DISTANCE_LOD].0, "distance_lod");
+        assert_eq!(config::TOGGLES[config::DRAW_BATCHING].0, "draw_batching");
+        assert_eq!(settings_buttons().len(), config::TOGGLES.len() + 1);
+        let last = settings_buttons().pop().unwrap_or_default();
+        assert!(last.starts_with("LOD distance:"), "{last}");
+        assert_eq!(VERSION, "3.0.0");
+    }
+
     #[test]
     fn engine_facade_options_and_hud() {
         // The only test touching the global options/counters.
@@ -1974,7 +2907,7 @@ mod tests {
 
 
         // Mesher: greedy + cache (same global options, so it lives in this test).
-        let jobs = [greedy_mesh::MeshJob { pos: [0, 0, 0], section: &s, neighbors: Neighbors::default(), light: None, version: Some(1) }];
+        let jobs = [greedy_mesh::MeshJob { pos: [0, 0, 0], section: &s, neighbors: Neighbors::default(), light: None, version: Some(1), lod: 0 }];
         config::set(config::GREEDY_MESHING, true);
         config::set(config::MESH_CACHING, true);
         let first = engine::build_meshes(&jobs, &p);
@@ -1982,7 +2915,7 @@ mod tests {
         assert!(engine::cache_len() >= 1);
         let again = engine::build_meshes(&jobs, &p);
         assert!(std::sync::Arc::ptr_eq(&first[0], &again[0]), "static chunk comes from the cache");
-        let bumped = [greedy_mesh::MeshJob { pos: [0, 0, 0], section: &s, neighbors: Neighbors::default(), light: None, version: Some(2) }];
+        let bumped = [greedy_mesh::MeshJob { pos: [0, 0, 0], section: &s, neighbors: Neighbors::default(), light: None, version: Some(2), lod: 0 }];
         assert!(!std::sync::Arc::ptr_eq(&first[0], &engine::build_meshes(&bumped, &p)[0]));
         assert_eq!(engine::on_block_changed([3, 3, 3]), 1);
         config::set(config::GREEDY_MESHING, false);
@@ -2003,5 +2936,32 @@ mod tests {
         assert_eq!(flip(config::HUD), Some(("hud", true)));
         assert_eq!(flip(99), None);
         assert_eq!(config::stored(false), "false");
+
+        // v3: smooth lighting + LOD through the facade (same global options, so it lives here).
+        config::set(config::SMOOTH_LIGHTING, true);
+        config::set(config::DISTANCE_LOD, true);
+        config::set(config::DRAW_BATCHING, true);
+        config::set_lod_distance(8);
+        assert_eq!(engine::lod_level([0, 0, 0], [0, 0, 0]), 0);
+        assert_eq!(engine::lod_level([10, 0, 0], [0, 0, 0]), 1);
+        let far = [greedy_mesh::MeshJob { pos: [0, 0, 0], section: &s, neighbors: Neighbors::default(), light: None, version: Some(9), lod: 2 }];
+        let coarse = engine::build_meshes(&far, &p);
+        assert_eq!(coarse[0].vertex_count(), 24);
+        config::set(config::DISTANCE_LOD, false);
+        assert_eq!(engine::lod_level([10, 0, 0], [0, 0, 0]), 0);
+        let near = engine::build_meshes(&far, &p);
+        assert!(!std::sync::Arc::ptr_eq(&coarse[0], &near[0]), "LOD level is part of the cache key");
+        config::set(config::DISTANCE_LOD, true);
+        let plan = engine::plan_draws([0.0; 3], &[([0, 0, 0], std::sync::Arc::clone(&near[0])), ([1, 0, 0], std::sync::Arc::clone(&near[0]))], &p);
+        assert_eq!(plan.draw_calls, 1);
+        assert_eq!(plan.draw_calls_unbatched, 2);
+        assert_eq!(flip_any(config::TOGGLES.len()).map(|(k, _)| k), Some("lod_distance"));
+        assert_eq!(flip_any(config::DRAW_BATCHING), Some(("draw_batching", "false")));
+        assert_eq!(flip_any(config::DRAW_BATCHING), Some(("draw_batching", "true")));
+        assert_eq!(flip_any(99), None);
+        on_frame(Duration::from_millis(8), |_| None);
+        let lines = hud_lines(60.0);
+        assert!(lines.iter().any(|l| l.starts_with("Polygons saved:")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Draw calls:")), "{lines:?}");
     }
 }

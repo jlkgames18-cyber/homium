@@ -13,6 +13,9 @@ A Sodium-style rendering helper written as a **native Horizon mod** (horizon-mix
 | **v2** Parallel greedy meshing: coplanar faces of one block + light become one quad (16x16x16 sections, rayon) | `runtime.rs` → `greedy_mesh` |
 | **v2** Bit-packed vertices: one `u64` per vertex, 16-bit indices, camera-relative section offsets, WGSL decoder | `runtime.rs` → `vertex_pack` |
 | **v2** Chunk mesh cache: position + version + mode → mesh (LRU, invalidated on block edits) | `runtime.rs` → `mesh_cache` |
+| **v3** Smooth lighting: per-corner light + vertex AO (2 bits, packed in the `u64` vertex, decoded by `WGSL_UNPACK`), AO-aware triangle diagonal | `runtime.rs` → `greedy_mesh` (`face_shade`), `vertex_pack` |
+| **v3** Distance LOD: sections beyond the player's distance are meshed on a 2x2x2 / 4x4x4 / 8x8x8 grid (far fewer triangles) | `runtime.rs` → `lod_mesher` |
+| **v3** Draw batching: Opaque / Translucent split, front-to-back / back-to-front sorting, one multi-draw indirect batch per material | `runtime.rs` → `draw_batcher` |
 | Facade used by the mesher: private rayon pool, honours the in-game options, feeds the HUD | `runtime.rs` → `engine` |
 | In-game options page (Options > Mods) + HUD + key (F8) | `list.rs`, `settings.rs`, `click.rs`, `hud.rs`, `key.rs` |
 | Render-loop hook (`native_frame`) | `frame.rs` |
@@ -20,8 +23,29 @@ A Sodium-style rendering helper written as a **native Horizon mod** (horizon-mix
 | Pinned Horizon / horizon-mixins revisions | `compatibility.json` |
 
 Options (Options > Mods > Horizon Rust Optimizer): Hidden face culling, Frustum culling,
-Parallel processing, Statistics HUD, **Greedy meshing**, **Mesh caching**.
+Parallel processing, Statistics HUD, Greedy meshing, Mesh caching, **Smooth lighting**,
+**Distance LOD**, **Draw batching**, and the **LOD distance** button (4 / 6 / 8 / 12 / 16 / 24 / 32 chunks, default 12).
 Mesher mode = Greedy meshing (if ON) > Face culling (if ON) > Vanilla. The HUD key defaults to F8.
+
+### What's new in v3
+
+* **Smooth lighting / AO** - every face corner looks at its 3 neighbours (two sides + diagonal) next to the
+  cell in front of the face: AO level 0..3 (2 bits, vertex bits 54..56) and the averaged sky/block light.
+  Faces shaded alike still merge in the greedy mesher; differently shaded cells stay 1x1 and the quad
+  diagonal follows the AO (no anisotropy artefacts). Shader: `v.ao`, `ao_factor(v.ao)`.
+  Diagonal sections are not available to the mesher, such samples count as open air.
+* **Distance LOD** - `engine::lod_level(section, camera_section)` gives a level per section
+  (0 = full; +1 level every *LOD distance* chunks, max 3). Set it in `MeshJob::lod`. The level is part of the
+  mesh-cache key, so a section is re-meshed only when its level changes. LOD meshes use the same
+  packed vertex format and shader.
+* **Draw batching** - `engine::plan_draws(camera, &[(pos, mesh)], &block_props)` returns a `BatchPlan`:
+  per material (`opaque`, `translucent`) one vertex buffer, one index buffer (16-bit when possible, `base_vertex`
+  does the rest), a buffer of `DrawIndexedIndirect` commands (`command_bytes()`, wgpu `INDIRECT` usage) and
+  camera-relative origins (`origin_bytes()`, read with `first_instance` / `instance_index`).
+  Use `multi_draw_indexed_indirect` (`MULTI_DRAW_INDIRECT`, `INDIRECT_FIRST_INSTANCE`); without those features
+  loop over the commands, the data is the same.
+* **F8 HUD** - new lines: option states, polygons saved vs. vanilla (triangles), draw calls with the % batching
+  saves, and the number of LOD sections.
 
 ## Use it from the mesher / camera code
 
@@ -38,6 +62,8 @@ let faces = masks[0].pack_faces(jobs[0].section);      // u32 per face: x,y,z,fa
 
 // 3. v2: one call = cull + greedy merge + bit-pack + cache (honours the options)
 let meshes = engine::build_meshes(&mesh_jobs, &block_props);   // Vec<Arc<PackedMesh>>
+// v3: set `MeshJob::lod = engine::lod_level(section_pos, camera_section)` per job first, then
+let plan = engine::plan_draws(camera_pos, &visible_meshes, &block_props);  // BatchPlan: opaque + translucent
 // upload: mesh.vertex_bytes() (VertexFormat::Uint32x2), mesh.index_bytes() (Uint16 when mesh.indices.is_u16())
 // shader: vertex_pack::WGSL_UNPACK + vertex_pack::section_offset(pos, camera) as the camera-relative origin
 engine::on_block_changed([x, y, z]);                           // block break / place -> rebuild only that chunk
@@ -52,7 +78,7 @@ ones hide the face between two of themselves (`set_cull_same`).
 
 ```bash
 cargo test --release        # unit tests, no game needed
-python3 tools/package.py    # target/horizon_rust_optimizer-2.0.0.hnmod (source-only bundle)
+python3 tools/package.py    # target/horizon_rust_optimizer-3.0.0.hnmod (source-only bundle)
 ```
 
 To build it into a custom Horizon executable follow the official native-mod flow:
