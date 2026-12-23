@@ -1,0 +1,11 @@
+# Entry for the horizon-mods registry (https://github.com/horizon-rust/horizon-mods, mods/<id>.toml).
+# The registry wants an icon PNG of at most 256 KiB in that repository, or an https:// address:
+# use assets/icon.png (512x512, < 256 KiB) as icons/horizon_rust_optimizer.png when you submit it.
+id = "horizon_rust_optimizer"
+kind = "mod"
+name = "Horizon Rust Optimizer (Homium)"
+summary = "Sodium-style rendering optimizer: greedy meshing, smooth lighting + AO, LOD, draw batching, GPU arena, presets."
+authors = ["Homium contributors"]
+license = "MIT"
+source = "https://github.com/jlkgames18-cyber/homium"
+icon = "icons/horizon_rust_optimizer.png"

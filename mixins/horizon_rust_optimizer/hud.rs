@@ -15,7 +15,7 @@ fn horizon_rust_optimizer_hud(
     if !m::config::enabled(m::config::HUD) || !game.native_corner_shown(corner) {
         return;
     }
-    let lines = m::hud_lines(game.native_frame_rate().0);
+    let lines = m::hud_lines(game.native_frame_rate().0 as f32);
     let w = lines.iter().map(|l| game.native_text_width(l)).fold(0.0, f32::max) + 4.0;
     let h = 10.0 * lines.len() as f32 + 2.0;
     let (x, y) = corners.place(corner, w, h);

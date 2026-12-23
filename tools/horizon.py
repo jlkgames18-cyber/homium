@@ -2,7 +2,6 @@
 """Export pinned sources, apply the template bundle and build a native Horizon."""
 import argparse
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
@@ -14,6 +13,12 @@ import tarfile
 import tempfile
 import time
 
+try:  # POSIX
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
+
 ROOT = Path(__file__).resolve().parents[1]
 COMPAT = json.loads((ROOT / "compatibility.json").read_text())
 PIN = COMPAT["horizon_revision"]
@@ -22,6 +27,17 @@ MIXINS = Path(os.environ.get("HORIZON_MIXINS", ROOT.parent / "horizon-mixins")).
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def extract(archive, member, destination):
+    """Extract one tar member; uses the safe `data` filter where the interpreter has it (3.11.4+)."""
+    try:
+        archive.extract(member, destination, filter="data")
+    except TypeError:
+        target = (Path(destination) / member.name).resolve()
+        if not target.is_relative_to(Path(destination).resolve()):
+            raise ValueError(f"unsafe path in archive: {member.name}")
+        archive.extract(member, destination)
 
 
 def stage(horizon, stages):
@@ -46,7 +62,7 @@ def stage(horizon, stages):
         try:
             with tarfile.open(fileobj=process.stdout, mode="r|") as archive:
                 for member in archive:
-                    archive.extract(member, temporary, filter="data")
+                    extract(archive, member, temporary)
         finally:
             process.stdout.close()
             code = process.wait()
@@ -95,9 +111,28 @@ def mixin_stage(horizon, stages):
 @contextlib.contextmanager
 def lock(path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        yield
+    with path.open("a+") as handle:
+        if fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        else:
+            handle.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.5)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+            else:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
 
 
 def main():
@@ -105,6 +140,7 @@ def main():
     parser.add_argument("action", choices=["stage", "check", "build", "test"])
     parser.add_argument("--horizon", type=Path, default=ROOT.parent / "horizon")
     parser.add_argument("--target-dir", type=Path, default=ROOT / "target/horizon-cargo")
+    parser.add_argument("--features", default="", help="comma separated Cargo features of horizon-client, e.g. audio,controllers (default: none, the headless build)")
     args = parser.parse_args()
     horizon = args.horizon.resolve()
     target = args.target_dir.resolve()
@@ -120,6 +156,8 @@ def main():
         if args.action != "stage":
             command = ["cargo", args.action, "--locked", "--offline", "-p", "horizon-client",
                        "--bin", "horizon-client", "--no-default-features", "--target-dir", str(target)]
+            if args.features:
+                command.extend(["--features", args.features])
             if args.action == "build":
                 command.extend(["--profile", "fast"])
             if args.action == "test":
@@ -137,7 +175,7 @@ def main():
                 print(json.dumps(report), file=sys.stderr)
                 return result.returncode
             if args.action == "build":
-                report["binary"] = str(target / "fast/horizon-client")
+                report["binary"] = str(target / "fast" / ("horizon-client.exe" if os.name == "nt" else "horizon-client"))
         print(json.dumps(report, indent=2))
         return 0
 

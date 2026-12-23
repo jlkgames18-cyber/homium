@@ -4,7 +4,7 @@
 The archive holds `horizon-native.json` and `mixins/<id>/` (only `.rs` and `.toml`), with fixed dates and
 modes, so the same sources always give the same bytes and the same SHA-256. Horizon's
 `horizon_mods::index::native` reads it without running anything; the launcher compiles it on the pinned
-Horizon revision. Output: target/horizon_rust_optimizer-5.0.0.hnmod. Based on levzzz5154's packager for Veinminer.
+Horizon revision. Output: target/horizon_rust_optimizer-5.1.0.hnmod. Based on levzzz5154's packager for Veinminer.
 """
 import hashlib
 import json
@@ -14,8 +14,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 GAME = '26.3'
-# The release this tree packages: the bundle must come out as horizon_rust_optimizer-5.0.0.hnmod.
-VERSION = '5.0.0'
+# The release this tree packages: the bundle must come out as horizon_rust_optimizer-5.1.0.hnmod.
+VERSION = '5.1.0'
 BUNDLE_ID = 'horizon_rust_optimizer'
 
 

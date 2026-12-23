@@ -1,6 +1,6 @@
 [package]
 name = "horizon-rust-optimizer"
-version = "5.0.0"
+version = "5.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -13,7 +13,6 @@ description = "Parallel face culling, greedy meshing, smooth lighting + AO, dist
 path = "mixins/horizon_rust_optimizer/runtime.rs"
 
 [dependencies]
-rayon = "1.10"
 glam = "0.30"
 
 [profile.release]

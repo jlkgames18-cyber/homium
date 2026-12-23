@@ -6,7 +6,8 @@
 //
 // Layout:
 //   section   16x16x16 chunk sections, faces, neighbours, block opacity table
-//   face_cull parallel hidden-face / occlusion culling (rayon)
+//   par       v5.1: tiny std-only data-parallel helpers (replaces rayon, which Horizon does not depend on)
+//   face_cull parallel hidden-face / occlusion culling
 //   frustum   fast AABB-vs-frustum culling (glam; ZeroToOne, MinusOneToOne and ReversedZ depth)
 //   greedy_mesh  parallel greedy meshing: coplanar faces of one block + light become one quad;
 //                v3 smooth lighting: per-corner light + vertex AO (faces shaded alike still merge)
@@ -23,16 +24,15 @@
 //                never hide the faces of solid blocks, same smooth light
 //   gpu_arena v4: sub-allocation of mesh data inside a few big vertex / index pages (no per-frame buffer churn)
 //   pipeline  v4: what the mixin hooks call: tables, mesher / block / render hooks, resident meshes, per-frame draw plan
-//   engine    the facade the mixin hooks and the mesher call (dedicated rayon pool, honours the options)
+//   engine    the facade the mixin hooks and the mesher call (parallel through `par`, honours the options)
 
 use glam::{Mat4, Vec3, Vec4};
-use rayon::prelude::*;
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::time::Duration;
 
 pub const ID: &str = "horizon_rust_optimizer";
 pub const NAME: &str = "Horizon Rust Optimizer";
-pub const VERSION: &str = "5.0.0";
+pub const VERSION: &str = "5.1.0";
 pub const DESCRIPTION: &str =
     "Parallel face culling, greedy meshing, smooth lighting + AO, distance LOD (automatic, adaptive to your FPS target), draw batching, mesh caching, packed vertices, frustum culling, fluid / non-cubic block meshes, a GPU arena allocator, quality presets and frame time statistics.";
 pub const AUTHOR: &str = "Horizon Rust Optimizer contributors";
@@ -214,11 +214,145 @@ pub mod section {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Data parallelism (std only)
+//
+// v5.1: the optimizer used rayon, but this file is injected into Horizon's `horizon-client-render` crate, which
+// does not depend on rayon, and horizon-mixins cannot add registry packages that Horizon's Cargo.lock does not
+// already contain. These helpers only need `std`: tasks are handed out through an atomic counter (so uneven tasks
+// balance themselves), results always come back in input order, and the calling thread works too.
+// ---------------------------------------------------------------------------------------------
+pub mod par {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::OnceLock;
+
+    // Threads that take part in one parallel call (the caller included). One core is left to the game itself.
+    pub fn threads() -> usize {
+        static THREADS: OnceLock<usize> = OnceLock::new();
+        *THREADS.get_or_init(|| {
+            let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+            cores.saturating_sub(1).max(1)
+        })
+    }
+
+    // Runs `worker` on up to `workers` threads (the caller is one of them). A thread that cannot be spawned is
+    // simply missing: the others pull its share from the shared counter.
+    fn fan_out<W: Fn() + Sync>(workers: usize, worker: W) {
+        std::thread::scope(|scope| {
+            for i in 1..workers {
+                let _ = std::thread::Builder::new().name(format!("hro-worker-{i}")).spawn_scoped(scope, &worker);
+            }
+            worker();
+        });
+    }
+
+    // `f(0), f(1), ... f(n - 1)` in index order; `grain` consecutive indices form one task (use 1 for heavy items).
+    pub fn map_range<R: Send>(n: usize, grain: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
+        let grain = grain.max(1);
+        let tasks = n.div_ceil(grain);
+        let workers = threads().min(tasks);
+        if workers <= 1 {
+            return (0..n).map(f).collect();
+        }
+        let next = AtomicUsize::new(0);
+        let done = std::sync::Mutex::new(Vec::<(usize, Vec<R>)>::with_capacity(tasks));
+        fan_out(workers, || {
+            let mut mine = Vec::new();
+            loop {
+                let task = next.fetch_add(1, Ordering::Relaxed);
+                if task >= tasks {
+                    break;
+                }
+                let range = task * grain..((task + 1) * grain).min(n);
+                mine.push((task, range.map(&f).collect::<Vec<R>>()));
+            }
+            done.lock().unwrap_or_else(|p| p.into_inner()).extend(mine);
+        });
+        let mut parts = done.into_inner().unwrap_or_else(|p| p.into_inner());
+        parts.sort_unstable_by_key(|(task, _)| *task);
+        parts.into_iter().flat_map(|(_, part)| part).collect()
+    }
+
+    // `f(&item)` for every item, in order.
+    pub fn map_slice<T: Sync, R: Send>(items: &[T], grain: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+        map_range(items.len(), grain, |i| f(&items[i]))
+    }
+
+    // `f(chunk_index, chunk)` for every `size`-element chunk of `data`, in order; the chunks are disjoint, so each
+    // call may write its own chunk. Chunks are dealt out up front (use it for a few similar-sized chunks).
+    pub fn map_chunks_mut<T: Send, R: Send>(data: &mut [T], size: usize, f: impl Fn(usize, &mut [T]) -> R + Sync) -> Vec<R> {
+        let chunks: Vec<(usize, &mut [T])> = data.chunks_mut(size.max(1)).enumerate().collect();
+        let count = chunks.len();
+        let workers = threads().min(count);
+        if workers <= 1 {
+            return chunks.into_iter().map(|(i, chunk)| f(i, chunk)).collect();
+        }
+        let mut lanes: Vec<Vec<(usize, &mut [T])>> = (0..workers).map(|_| Vec::new()).collect();
+        for (i, chunk) in chunks {
+            lanes[i % workers].push((i, chunk));
+        }
+        let mut results: Vec<Option<R>> = (0..count).map(|_| None).collect();
+        let f = &f;
+        let finished: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
+            let mut lanes = lanes.into_iter();
+            let own = lanes.next().unwrap_or_default();
+            let handles: Vec<_> = lanes
+                .map(|lane| scope.spawn(move || lane.into_iter().map(|(i, chunk)| (i, f(i, chunk))).collect::<Vec<_>>()))
+                .collect();
+            let mut all = vec![own.into_iter().map(|(i, chunk)| (i, f(i, chunk))).collect::<Vec<_>>()];
+            for handle in handles {
+                match handle.join() {
+                    Ok(part) => all.push(part),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            all
+        });
+        for (i, r) in finished.into_iter().flatten() {
+            results[i] = Some(r);
+        }
+        results.into_iter().flatten().collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn map_range_keeps_the_order_for_every_grain() {
+            for n in [0usize, 1, 2, 7, 100, 1000] {
+                for grain in [1usize, 3, 256, 5000] {
+                    let got = map_range(n, grain, |i| i * 2);
+                    let want: Vec<usize> = (0..n).map(|i| i * 2).collect();
+                    assert_eq!(got, want, "n={n} grain={grain}");
+                }
+            }
+        }
+
+        #[test]
+        fn map_slice_matches_the_sequential_map() {
+            let data: Vec<u32> = (0..513).collect();
+            assert_eq!(map_slice(&data, 4, |&v| v + 1), data.iter().map(|&v| v + 1).collect::<Vec<_>>());
+        }
+
+        #[test]
+        fn map_chunks_mut_writes_disjoint_chunks_in_order() {
+            let mut data = vec![0u32; 64];
+            let sums = map_chunks_mut(&mut data, 16, |i, chunk| {
+                chunk.iter_mut().for_each(|v| *v = i as u32 + 1);
+                chunk.len()
+            });
+            assert_eq!(sums, vec![16; 4]);
+            assert!(data.chunks(16).enumerate().all(|(i, c)| c.iter().all(|&v| v == i as u32 + 1)));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Parallel hidden-face / occlusion culling
 // ---------------------------------------------------------------------------------------------
 pub mod face_cull {
+    use super::par;
     use super::section::{index, BlockId, BlockProps, Face, Neighbors, Section, AIR, AREA, SIZE, VOLUME};
-    use rayon::prelude::*;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Execution {
@@ -366,12 +500,9 @@ pub mod face_cull {
                 .enumerate()
                 .map(|(y, layer)| mask_layer(section, nb, props, y, layer))
                 .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)),
-            Execution::Parallel => mask
-                .bits
-                .par_chunks_mut(AREA)
-                .enumerate()
-                .map(|(y, layer)| mask_layer(section, nb, props, y, layer))
-                .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1)),
+            Execution::Parallel => par::map_chunks_mut(&mut mask.bits, AREA, |y, layer| mask_layer(section, nb, props, y, layer))
+                .into_iter()
+                .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)),
         };
         mask.blocks = blocks;
         mask.visible_faces = faces;
@@ -385,11 +516,9 @@ pub mod face_cull {
         pub neighbors: Neighbors<'a>,
     }
 
-    // Many sections at once: one rayon task per section (the best split when a whole view is remeshed).
+    // Many sections at once: one task per section (the best split when a whole view is remeshed).
     pub fn cull_sections(jobs: &[SectionJob<'_>], props: &BlockProps) -> Vec<FaceMask> {
-        jobs.par_iter()
-            .map(|job| compute_mask(job.section, &job.neighbors, props, Execution::Sequential))
-            .collect()
+        par::map_slice(jobs, 1, |job| compute_mask(job.section, &job.neighbors, props, Execution::Sequential))
     }
 }
 
@@ -397,8 +526,7 @@ pub mod face_cull {
 // Frustum culling
 // ---------------------------------------------------------------------------------------------
 pub mod frustum {
-    use super::{Mat4, ParallelIterator, Vec3, Vec4};
-    use rayon::prelude::*;
+    use super::{par, Mat4, Vec3, Vec4};
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Aabb {
@@ -516,11 +644,7 @@ pub mod frustum {
     // One flag per section position, in parallel.
     pub fn visible_sections(frustum: &Frustum, positions: &[[i32; 3]], params: &CullParams, parallel: bool) -> Vec<bool> {
         if parallel {
-            positions
-                .par_iter()
-                .with_min_len(256)
-                .map(|&pos| section_visible(frustum, pos, params))
-                .collect()
+            par::map_slice(positions, 256, |&pos| section_visible(frustum, pos, params))
         } else {
             positions.iter().map(|&pos| section_visible(frustum, pos, params)).collect()
         }
@@ -1123,8 +1247,8 @@ pub mod stats {
 // ---------------------------------------------------------------------------------------------
 pub mod greedy_mesh {
     use super::face_cull::{self, Execution, FaceMask};
+    use super::par;
     use super::section::{index, BlockId, BlockProps, Face, Neighbors, Section, AREA, SIZE, VOLUME};
-    use rayon::prelude::*;
 
     // A merged face. (x, y, z) is the block holding the quad's minimum (u, v) corner; the quad
     // covers `w` blocks along the face's u axis and `h` blocks along its v axis.
@@ -1563,7 +1687,7 @@ pub mod greedy_mesh {
         let quads: Vec<Quad> = match execution {
             Execution::Sequential => (0..tasks).flat_map(&task).collect(),
             Execution::Parallel => {
-                let parts: Vec<Vec<Quad>> = (0..tasks).into_par_iter().map(&task).collect();
+                let parts: Vec<Vec<Quad>> = par::map_range(tasks, 1, task);
                 parts.into_iter().flatten().collect()
             }
         };
@@ -1587,11 +1711,9 @@ pub mod greedy_mesh {
         mesh_from_mask(section, &mask, light, execution)
     }
 
-    // Many sections at once: one rayon task per section.
+    // Many sections at once: one task per section.
     pub fn mesh_sections(jobs: &[MeshJob<'_>], props: &BlockProps, cull: bool) -> Vec<GreedyMesh> {
-        jobs.par_iter()
-            .map(|job| mesh_section(job.section, &job.neighbors, props, job.light, cull, Execution::Sequential))
-            .collect()
+        par::map_slice(jobs, 1, |job| mesh_section(job.section, &job.neighbors, props, job.light, cull, Execution::Sequential))
     }
 }
 
@@ -2431,37 +2553,21 @@ pub mod engine {
     use super::greedy_mesh::{self, GreedyMesh, MeshJob};
     use super::lod_mesher;
     use super::mesh_cache::{self, MeshCache};
+    use super::par;
     use super::section::{BlockProps, Section};
     use super::special_blocks::{self, SpecialRegistry};
     use super::stats;
     use super::vertex_pack::{self, PackedMesh};
-    use rayon::prelude::*;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
     // Sections kept in the mesh cache.
     const CACHE_CAPACITY: usize = 16384;
 
-    // A private rayon pool: the game's own threads are never starved or reconfigured.
-    fn pool() -> Option<&'static rayon::ThreadPool> {
-        static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-        POOL.get_or_init(|| {
-            let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(cores.saturating_sub(1).max(1))
-                .thread_name(|i| format!("hro-worker-{i}"))
-                .build()
-                .ok()
-        })
-        .as_ref()
-    }
-
-    // Runs `work` on the private pool (or on the caller if the pool could not be built).
-    fn run<R: Send>(work: impl FnOnce() -> R + Send) -> R {
-        match pool() {
-            Some(pool) => pool.install(work),
-            None => work(),
-        }
+    // Runs `work` on the calling thread: the parallel helpers (`par`) fan out by themselves. (This used to hand the
+    // work to a private rayon pool; the call sites stay, so the intent "this is the parallel part" stays visible.)
+    fn run<R>(work: impl FnOnce() -> R) -> R {
+        work()
     }
 
     fn lock_cache() -> MutexGuard<'static, MeshCache> {
@@ -2650,7 +2756,7 @@ pub mod engine {
         if caching {
             let version_of = |job: &MeshJob<'_>| job.version.unwrap_or_else(|| mesh_cache::auto_version(job));
             versions = if parallel {
-                run(|| jobs.par_iter().map(version_of).collect())
+                run(|| par::map_slice(jobs, 1, version_of))
             } else {
                 jobs.iter().map(version_of).collect()
             };
@@ -2671,10 +2777,7 @@ pub mod engine {
 
         let built: Vec<Built> = if parallel {
             run(|| {
-                missing
-                    .par_iter()
-                    .map(|&i| mesh_one(&jobs[i], props, greedy, cull, smooth, Execution::Sequential, special))
-                    .collect()
+                par::map_slice(&missing, 1, |&i| mesh_one(&jobs[i], props, greedy, cull, smooth, Execution::Sequential, special))
             })
         } else {
             missing
@@ -2749,7 +2852,7 @@ pub mod engine {
             missing.extend(0..jobs.len());
         }
         let built: Vec<Arc<MaterialMesh>> = if parallel {
-            run(|| missing.par_iter().map(|&i| one(&jobs[i])).collect())
+            run(|| par::map_slice(&missing, 1, |&i| one(&jobs[i])))
         } else {
             missing.iter().map(|&i| one(&jobs[i])).collect()
         };
@@ -2794,7 +2897,7 @@ pub mod engine {
         let batched = config::enabled(config::DRAW_BATCHING);
         let split = |(_, m): &([i32; 3], SectionMeshes)| draw_batcher::split_material(&m.terrain, props);
         let parts: Vec<MaterialMesh> = if config::enabled(config::PARALLEL) {
-            run(|| meshes.par_iter().map(split).collect())
+            run(|| par::map_slice(meshes, 1, split))
         } else {
             meshes.iter().map(split).collect()
         };
@@ -2816,7 +2919,7 @@ pub mod engine {
         let batched = config::enabled(config::DRAW_BATCHING);
         let split = |(_, mesh): &([i32; 3], Arc<PackedMesh>)| draw_batcher::split_material(mesh, props);
         let parts: Vec<MaterialMesh> = if config::enabled(config::PARALLEL) {
-            run(|| meshes.par_iter().map(split).collect())
+            run(|| par::map_slice(meshes, 1, split))
         } else {
             meshes.iter().map(split).collect()
         };
@@ -4833,7 +4936,7 @@ mod tests {
         assert!(buttons[config::TOGGLES.len()].starts_with("LOD distance:"), "{buttons:?}");
         assert!(buttons[config::TOGGLES.len() + 1].starts_with("Target FPS"), "{buttons:?}");
         assert!(buttons[config::TOGGLES.len() + 2].starts_with("Preset:"), "{buttons:?}");
-        assert_eq!(VERSION, "5.0.0");
+        assert_eq!(VERSION, "5.1.0");
     }
 
     #[test]
@@ -5036,7 +5139,7 @@ mod tests {
         pipeline::set_camera([0.0; 3]);
         // The F9 key and the HUD show the preset.
         presets::apply(1);
-        assert!(hud_lines(60.0)[0].starts_with("Horizon Rust Optimizer 5.0.0 [Balanced]"));
+        assert!(hud_lines(60.0)[0].starts_with("Horizon Rust Optimizer 5.1.0 [Balanced]"));
         assert!(hud_lines(60.0).iter().any(|l| l.starts_with("Adaptive LOD: OFF")));
         assert!(!cycle_preset().is_empty());
         assert_eq!(presets::current_name(), "Performance");
@@ -5147,26 +5250,13 @@ mod tests {
         assert_eq!(presets::MASK & (1 << config::HUD), 0);
     }
 
+    // `every_version_string_agrees` (and the hook-wiring check) read the mixin sources with `include_str!`, which the
+    // horizon-mixins support-module validator rejects (support modules must be self-contained). They live in
+    // `tests/wiring.rs` (an integration test of the standalone crate) instead.
     #[test]
-    fn every_version_string_agrees() {
-        let cargo = env!("CARGO_PKG_VERSION");
-        assert_eq!(cargo, VERSION);
-        let manifest = include_str!("horizon-mixin.toml");
-        assert!(manifest.contains(&format!("version = \"{VERSION}\"")), "horizon-mixin.toml has another version");
-        assert!(manifest.contains(&format!("id = \"{ID}\"")));
+    fn key_table_is_well_formed() {
         for key in KEYS {
             assert!(!key[0].is_empty() && !key[1].is_empty() && key[2].starts_with("key.keyboard."), "{key:?}");
-        }
-        // The mixin hooks only call functions that exist (a typo would only show when Horizon is built).
-        for (file, needles) in [
-            (include_str!("key.rs"), &["cycle_preset", "toggle_hud"][..]),
-            (include_str!("click.rs"), &["m::click("][..]),
-            (include_str!("mesher_hook.rs"), &["lod_for"][..]),
-            (include_str!("render_hook.rs"), &["set_camera"][..]),
-        ] {
-            for needle in needles {
-                assert!(file.contains(needle), "{needle}");
-            }
         }
     }
 

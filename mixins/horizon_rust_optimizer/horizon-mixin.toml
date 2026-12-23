@@ -1,6 +1,6 @@
 [mod]
 id = "horizon_rust_optimizer"
-version = "5.0.0"
+version = "5.1.0"
 priority = 100
 
 # v3 hooked only Horizon's native hook points (native_frame / native_hud / native_key / native_mods /
@@ -97,23 +97,26 @@ bindings = [
 # ---- v4: automatic wiring ---------------------------------------------------------------------
 
 # Block facts -> opacity table, "hides its twin" table, fluid blocks (water / lava with their level).
+# HEAD of `Mesher::mesh` (the tables are configured lazily, once per `MeshTables`): horizon-mixins cannot rewrite
+# the returns of `MeshTables::new` / `Mesher::mesh` because their bodies contain closures and `?`.
 [[injection]]
 id = "tables"
-kind = "RETURN"
-target = "horizon_client_render::mesher::MeshTables::new"
+kind = "HEAD"
+target = "horizon_client_render::mesher::Mesher<'_>::mesh"
+priority = 90
 helper = "tables_hook.rs"
 bindings = [
-  { name = "tables", ty = "crate::Result<crate::mesher::MeshTables>", value = "$value" },
+  { name = "mesher", ty = "&crate::mesher::Mesher<'_>", value = "&*self" },
 ]
 
 # Chunk meshing (worker threads): every meshed section also goes through cull + greedy + special blocks into the GPU arena.
 [[injection]]
 id = "mesher"
-kind = "RETURN"
+kind = "HEAD"
 target = "horizon_client_render::mesher::Mesher<'_>::mesh"
+priority = 100
 helper = "mesher_hook.rs"
 bindings = [
-  { name = "mesh", ty = "crate::mesher::SectionMesh", value = "$value" },
   { name = "region", ty = "&[[Option<&crate::chunk::Chunk>; 3]; 3]", value = "region" },
   { name = "sy", ty = "i32", value = "sy" },
 ]
@@ -136,8 +139,6 @@ kind = "HEAD"
 target = "horizon_client_render::gfx::Renderer::draw_frame"
 helper = "render_hook.rs"
 bindings = [
-  { name = "device", ty = "&wgpu::Device", value = "&self.device" },
-  { name = "queue", ty = "&wgpu::Queue", value = "&self.queue" },
-  { name = "camera", ty = "glam::DVec3", value = "frame.camera" },
-  { name = "distance", ty = "f32", value = "frame.distance" },
+  { name = "renderer", ty = "&crate::gfx::Renderer", value = "&*self" },
+  { name = "frame", ty = "&crate::gfx::Frame<'_>", value = "frame" },
 ]

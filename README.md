@@ -81,7 +81,7 @@ Mesher mode = Greedy meshing (if ON) > Face culling (if ON) > Vanilla. The HUD k
   buffer creation / destruction, so no allocation hitches when flying across chunks.
 * **F8 / options** - new option *Special block optimization* (OFF = special blocks are meshed like plain blocks), a
   `Special blocks: ON | quads: N` line and a `GPU arena: used/reserved MiB (%)` gauge (green, yellow > 75 %, red > 90 %).
-* Package: `python3 tools/package.py` -> `target/horizon_rust_optimizer-5.0.0.hnmod`.
+* Package: `python3 tools/package.py` -> `target/horizon_rust_optimizer-5.1.0.hnmod`.
 
 ### What's new in v5
 
@@ -142,7 +142,7 @@ ones hide the face between two of themselves (`set_cull_same`).
 ```bash
 cargo test --release        # 49 unit + randomised tests, no game needed
 cargo clippy --release --all-targets -- -D warnings
-python3 tools/package.py    # target/horizon_rust_optimizer-5.0.0.hnmod (source-only bundle)
+python3 tools/package.py    # target/horizon_rust_optimizer-5.1.0.hnmod (source-only bundle)
 ```
 
 To build it into a custom Horizon executable follow the official native-mod flow:

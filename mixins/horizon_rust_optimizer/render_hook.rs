@@ -1,7 +1,9 @@
 // Render hook (HEAD of `Renderer::draw_frame`): once per frame the optimizer frees old arena ranges, creates the arena
 // pages (big wgpu buffers) and writes the new meshes with `queue.write_buffer`, then publishes the frame's draw lists
 // (`pipeline::latest()`: per material, grouped by page pair, as indirect draw commands + camera-relative origins).
-fn horizon_rust_optimizer_draw(device: &wgpu::Device, queue: &wgpu::Queue, camera: glam::DVec3, distance: f32) {
+fn horizon_rust_optimizer_draw(renderer: &crate::gfx::Renderer, frame: &crate::gfx::Frame<'_>) {
+    // Bindings can only name parameters (no field access), so the pieces are taken here.
+    let (device, queue, camera, distance) = (&renderer.device, &renderer.queue, frame.camera, frame.distance);
     use crate::horizon_rust_optimizer as m;
     use m::gpu_arena::{BufferKind, GpuBackend};
     use std::collections::HashMap;
