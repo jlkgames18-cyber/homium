@@ -1,0 +1,25 @@
+[package]
+name = "horizon-rust-optimizer"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+description = "Parallel hidden-face culling and fast frustum culling for Horizon (Minecraft in Rust)"
+
+[lib]
+# This exact source is also injected into Horizon as `crate::game::horizon_rust_optimizer`
+# by horizon-mixins (see mixins/horizon_rust_optimizer/horizon-mixin.toml).
+path = "mixins/horizon_rust_optimizer/runtime.rs"
+
+[dependencies]
+rayon = "1.10"
+glam = "0.30"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+# Not part of any other workspace.
+[workspace]
