@@ -61,6 +61,8 @@ jobs:
       - name: Stage & Build Horizon with Homium
         shell: bash
         run: |
+          (cd horizon-mixins && cargo fetch --locked)
+          (cd horizon && cargo fetch --locked)
           cd homium
           python3 tools/horizon.py stage --horizon ../horizon
           python3 tools/horizon.py check --horizon ../horizon
