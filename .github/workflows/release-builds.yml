@@ -1,0 +1,86 @@
+name: Build Ready-to-Play Horizon Client
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.os_name }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os_name: Windows
+            runner: windows-latest
+            bin_name: horizon-client.exe
+            out_name: Horizon-Homium-Windows.zip
+          - os_name: Linux
+            runner: ubuntu-latest
+            bin_name: horizon-client
+            out_name: Horizon-Homium-Linux.zip
+
+    steps:
+      - name: Checkout Homium
+        uses: actions/checkout@v4
+        with:
+          path: homium
+
+      - name: Setup Rust 1.95.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Clone Pinned Horizon & Horizon-Mixins
+        shell: bash
+        run: |
+          git init horizon
+          cd horizon
+          git remote add origin https://github.com
+          git fetch --depth 1 origin ba6344a59cb9e755b730dcf02285fc0d33b97d3c
+          git checkout FETCH_HEAD
+          cd ..
+
+          git init horizon-mixins
+          cd horizon-mixins
+          git remote add origin https://github.com
+          git fetch --depth 1 origin d9c83d7096b7ea5b83678da2efdfd6161f74997e
+          git checkout FETCH_HEAD
+          cd ..
+
+      - name: Stage & Build Horizon with Homium
+        shell: bash
+        run: |
+          cd homium
+          python3 tools/horizon.py stage --horizon ../horizon
+          python3 tools/horizon.py check --horizon ../horizon
+          python3 tools/horizon.py build --horizon ../horizon
+
+      - name: Package Ready-to-Play Client
+        shell: bash
+        run: |
+          mkdir -p dist
+          # البحث عن ملف التشغيل الناتج سواء في مجلد البناء المؤقت أو في horizon/target/release
+          FOUND_BIN=$(find . -type f -name "${{ matrix.bin_name }}" | grep "release" | head -n 1)
+          if [ -z "$FOUND_BIN" ]; then
+            echo "Error: Could not find compiled binary ${{ matrix.bin_name }}"
+            exit 1
+          fi
+          cp "$FOUND_BIN" "dist/${{ matrix.bin_name }}"
+          7z a "dist/${{ matrix.out_name }}" "./dist/${{ matrix.bin_name }}"
+
+      - name: Upload to GitHub Release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/${{ matrix.out_name }}
