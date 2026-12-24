@@ -5,12 +5,16 @@
 // (closures in the body). The only thing the hook needed from the mesh was "is anything drawn at all"; that is now read
 // from the section itself (an all-air section draws nothing). A buried section simply produces empty optimizer meshes.
 //
+// v6.0: idle unless the renderer consumes the plan (`pipeline::engaged`).
+//
 // v5.2: nothing consumes the arena while Draw batching is OFF, so the hook does nothing then (building meshes anyway
 // queued uploads that were never flushed: a memory leak). The whole body runs under the circuit breaker: a panic
 // switches the optimizer off instead of killing the mesher thread.
 fn horizon_rust_optimizer_mesh(region: &[[Option<&crate::chunk::Chunk>; 3]; 3], sy: i32) {
     use crate::horizon_rust_optimizer as m;
-    if !m::pipeline::active() || !m::config::enabled(m::config::DRAW_BATCHING) {
+    // v6.0: one atomic load. Horizon does not draw the optimizer's meshes yet, so meshing every section twice
+    // (capture 18^3 blocks, cull, greedy, pack, arena) was pure overhead on the worker threads: see `pipeline::engaged`.
+    if !m::pipeline::engaged() || !m::config::enabled(m::config::DRAW_BATCHING) {
         return;
     }
     m::guard::run(|| {

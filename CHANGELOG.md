@@ -1,5 +1,26 @@
 # Changelog
 
+## 6.0.0
+
+Performance / stability release for Windows (and Linux) builds: single-digit FPS and crashes.
+
+Root cause: the pinned Horizon revision never draws what the optimizer builds (nothing reads `pipeline::latest()`),
+yet v5.x ran its whole pipeline anyway: every meshed section was captured (18^3 blocks + light), culled, greedy-meshed,
+packed, copied into CPU arenas and uploaded to the GPU, on the game's own mesher threads, plus a per-frame arena pass
+on the render thread. Output that was never drawn, paid for with CPU time, hundreds of MiB of RAM / VRAM and a global lock.
+
+* The mesher, tables and render hooks are idle (one atomic load) until the renderer consumes the plan
+  (`pipeline::RENDERER_CONSUMES_PLAN`); developers can force the old pipeline with `HOMIUM_EXPERIMENTAL_PIPELINE=1`.
+* `par`: helper threads come from one global budget (`cores - 1` for ALL callers) instead of `cores - 1` fresh OS threads
+  per parallel call and per worker; jobs with fewer than 4 tasks never start a thread.
+* GPU arena uploads are budgeted (2 MiB per frame and arena, in order) instead of one burst of thousands of `write_buffer` calls.
+* HUD shows a "Standby" line while the pipeline is idle.
+* CI: fixed the broken clone URL (`https://github.com{ORG}/...` -> `https://github.com/${ORG}/...`), pinned revisions are
+  read from `compatibility.json`, the optimizer's tests run first, `incremental` is off for the shipped binary, audio +
+  controllers are built in (Linux system packages installed), a debug / suspiciously small binary is never packaged,
+  and the zip carries a README and (Windows) `Start-DX12/Vulkan/OpenGL.bat` launchers (`HORIZON_GRAPHICS_API`).
+
+
 ## 5.2.0
 Stability release: fixes the "1 FPS, then crash" behaviour reported in game.
 Root causes found in 5.1.0 and fixed:

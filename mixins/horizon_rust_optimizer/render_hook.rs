@@ -42,20 +42,24 @@ fn horizon_rust_optimizer_draw(renderer: &crate::gfx::Renderer, frame: &crate::g
         }
     }
 
-    // The mesher threads pick the LOD of every section from this (also when draw batching is OFF).
-    m::pipeline::set_camera([camera.x, camera.y, camera.z]);
-    let pages = PAGES.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut pages = pages.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    // v5.2: switched off / safe mode / Draw batching OFF: give the arena memory back (CPU side and the GPU pages).
-    if !m::pipeline::active() || !m::config::enabled(m::config::DRAW_BATCHING) {
+    // v6.0: idle (the normal case): no lock, no allocation. Anything left over from a previous state is released
+    // once; after that this is two atomic loads per frame.
+    if !m::pipeline::engaged() || !m::config::enabled(m::config::DRAW_BATCHING) {
         if m::pipeline::resident_hint() > 0 {
             m::pipeline::release_all();
         }
-        if !pages.is_empty() {
-            pages.clear();
+        if let Some(pages) = PAGES.get() {
+            let mut pages = pages.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !pages.is_empty() {
+                pages.clear();
+            }
         }
         return;
     }
+    // The mesher threads pick the LOD of every section from this.
+    m::pipeline::set_camera([camera.x, camera.y, camera.z]);
+    let pages = PAGES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut pages = pages.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut backend = Backend { device, queue, pages: &mut pages };
     let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
     // The render distance is in blocks; the optimizer counts sections. Frustum culling is Horizon's own at draw time.

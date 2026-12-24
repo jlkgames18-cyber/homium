@@ -81,7 +81,7 @@ Mesher mode = Greedy meshing (if ON) > Face culling (if ON) > Vanilla. The HUD k
   buffer creation / destruction, so no allocation hitches when flying across chunks.
 * **F8 / options** - new option *Special block optimization* (OFF = special blocks are meshed like plain blocks), a
   `Special blocks: ON | quads: N` line and a `GPU arena: used/reserved MiB (%)` gauge (green, yellow > 75 %, red > 90 %).
-* Package: `python3 tools/package.py` -> `target/horizon_rust_optimizer-5.2.0.hnmod`.
+* Package: `python3 tools/package.py` -> `target/horizon_rust_optimizer-6.0.0.hnmod`.
 
 ### What's new in v5
 
@@ -109,6 +109,15 @@ Mesher mode = Greedy meshing (if ON) > Face culling (if ON) > Vanilla. The HUD k
   stay inside the section, packed meshes have valid indices, and fuzz the GPU arena (no overlapping ranges ever). A test
   also checks that every version string agrees and that the mixin hook files call functions that exist.
 * **CI** - `.github/workflows/ci.yml` runs the tests (release and debug), `clippy -D warnings` and builds the `.hnmod`.
+
+### What's new in v6.0 (Windows FPS + crash fix)
+
+Horizon (pinned revision) does not draw the meshes the optimizer builds, but v5.x built them anyway: a second
+meshing pass for every section on the game's mesher threads, CPU arenas, per-frame GPU uploads. That was the cause of
+single-digit FPS and out-of-memory crashes. v6.0 keeps the hooks but they are idle (one atomic load) until the renderer
+consumes the plan; the parallel helper uses one global thread budget; arena uploads are budgeted per frame.
+`HOMIUM_EXPERIMENTAL_PIPELINE=1` re-enables the old pipeline for development. Details in `CHANGELOG.md`.
+(الإصدار 6.0: إصلاح الفريمات المنخفضة والكراش على ويندوز - التفاصيل في CHANGELOG.md)
 
 ### What's new in v5.2 (stability)
 
@@ -149,7 +158,7 @@ ones hide the face between two of themselves (`set_cull_same`).
 ```bash
 cargo test --release        # 49 unit + randomised tests, no game needed
 cargo clippy --release --all-targets -- -D warnings
-python3 tools/package.py    # target/horizon_rust_optimizer-5.2.0.hnmod (source-only bundle)
+python3 tools/package.py    # target/horizon_rust_optimizer-6.0.0.hnmod (source-only bundle)
 ```
 
 To build it into a custom Horizon executable follow the official native-mod flow:

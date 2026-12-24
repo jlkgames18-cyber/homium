@@ -33,7 +33,7 @@ use std::time::Duration;
 
 pub const ID: &str = "horizon_rust_optimizer";
 pub const NAME: &str = "Horizon Rust Optimizer";
-pub const VERSION: &str = "5.2.0";
+pub const VERSION: &str = "6.0.0";
 pub const DESCRIPTION: &str =
     "Parallel face culling, greedy meshing, smooth lighting + AO, distance LOD (automatic, adaptive to your FPS target), draw batching, mesh caching, packed vertices, frustum culling, fluid / non-cubic block meshes, a GPU arena allocator, quality presets and frame time statistics.";
 pub const AUTHOR: &str = "Horizon Rust Optimizer contributors";
@@ -235,11 +235,61 @@ pub mod par {
         })
     }
 
-    // Runs `worker` on up to `workers` threads (the caller is one of them). A thread that cannot be spawned is
-    // simply missing: the others pull its share from the shared counter.
-    fn fan_out<W: Fn() + Sync>(workers: usize, worker: W) {
+    // v6.0: helper threads are a GLOBAL budget. v5.x spawned `cores - 1` fresh OS threads for every parallel call,
+    // and the game's mesher workers call this for every section at the same time: hundreds of thread creations per
+    // second (expensive on Windows) and many times more runnable threads than cores, which starved the render
+    // thread (single-digit FPS). Now all callers together never run more than `threads() - 1` helpers; a caller that
+    // gets none simply does the work itself (the shared counters keep the result identical).
+    static HELPERS_IN_USE: AtomicUsize = AtomicUsize::new(0);
+
+    // Below this many tasks a thread start costs more than it saves.
+    const MIN_TASKS_FOR_HELPERS: usize = 4;
+
+    struct Lease(usize);
+
+    impl Lease {
+        // Reserves up to `want` helper threads from what is left of the budget (possibly none).
+        fn take(want: usize) -> Lease {
+            let budget = threads().saturating_sub(1);
+            let mut used = HELPERS_IN_USE.load(Ordering::Relaxed);
+            loop {
+                let grant = want.min(budget.saturating_sub(used));
+                if grant == 0 {
+                    return Lease(0);
+                }
+                match HELPERS_IN_USE.compare_exchange_weak(used, used + grant, Ordering::AcqRel, Ordering::Relaxed) {
+                    Ok(_) => return Lease(grant),
+                    Err(now) => used = now,
+                }
+            }
+        }
+    }
+
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            if self.0 > 0 {
+                HELPERS_IN_USE.fetch_sub(self.0, Ordering::AcqRel);
+            }
+        }
+    }
+
+    // How many threads (the caller included) one call with `tasks` tasks may use right now.
+    fn lease_for(tasks: usize) -> Lease {
+        if tasks < MIN_TASKS_FOR_HELPERS {
+            return Lease(0);
+        }
+        Lease::take(threads().min(tasks).saturating_sub(1))
+    }
+
+    // Runs `worker` on the caller and on `helpers` extra threads. A thread that cannot be spawned is simply
+    // missing: the others pull its share from the shared counter.
+    fn fan_out<W: Fn() + Sync>(helpers: usize, worker: W) {
+        if helpers == 0 {
+            worker();
+            return;
+        }
         std::thread::scope(|scope| {
-            for i in 1..workers {
+            for i in 1..=helpers {
                 let _ = std::thread::Builder::new().name(format!("hro-worker-{i}")).spawn_scoped(scope, &worker);
             }
             worker();
@@ -250,13 +300,13 @@ pub mod par {
     pub fn map_range<R: Send>(n: usize, grain: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
         let grain = grain.max(1);
         let tasks = n.div_ceil(grain);
-        let workers = threads().min(tasks);
-        if workers <= 1 {
+        let lease = lease_for(tasks);
+        if lease.0 == 0 {
             return (0..n).map(f).collect();
         }
         let next = AtomicUsize::new(0);
         let done = std::sync::Mutex::new(Vec::<(usize, Vec<R>)>::with_capacity(tasks));
-        fan_out(workers, || {
+        fan_out(lease.0, || {
             let mut mine = Vec::new();
             loop {
                 let task = next.fetch_add(1, Ordering::Relaxed);
@@ -283,7 +333,8 @@ pub mod par {
     pub fn map_chunks_mut<T: Send, R: Send>(data: &mut [T], size: usize, f: impl Fn(usize, &mut [T]) -> R + Sync) -> Vec<R> {
         let chunks: Vec<(usize, &mut [T])> = data.chunks_mut(size.max(1)).enumerate().collect();
         let count = chunks.len();
-        let workers = threads().min(count);
+        let lease = lease_for(count);
+        let workers = lease.0 + 1;
         if workers <= 1 {
             return chunks.into_iter().map(|(i, chunk)| f(i, chunk)).collect();
         }
@@ -327,6 +378,24 @@ pub mod par {
                     assert_eq!(got, want, "n={n} grain={grain}");
                 }
             }
+        }
+
+        #[test]
+        fn helper_threads_stay_inside_the_global_budget() {
+            let budget = threads().saturating_sub(1);
+            let a = Lease::take(usize::MAX);
+            let b = Lease::take(usize::MAX);
+            assert!(a.0 <= budget && a.0 + b.0 <= budget, "a={} b={} budget={budget}", a.0, b.0);
+            drop((a, b));
+            // Everything is handed back: a nested / repeated call can lease again.
+            let c = Lease::take(usize::MAX);
+            assert_eq!(c.0, budget);
+        }
+
+        #[test]
+        fn small_jobs_never_start_threads() {
+            assert_eq!(lease_for(1).0, 0);
+            assert_eq!(lease_for(MIN_TASKS_FOR_HELPERS - 1).0, 0);
         }
 
         #[test]
@@ -3566,6 +3635,8 @@ pub mod gpu_arena {
     pub const INDEX_PAGE_BYTES: u64 = 8 << 20;
     pub const MAX_PAGES: usize = 8;
     pub const FRAMES_IN_FLIGHT: u64 = 3;
+    // Bytes of mesh data written to the GPU per frame and arena (the rest waits for the next frames).
+    pub const UPLOAD_BUDGET_BYTES: u64 = 2 << 20;
     // Offsets and sizes are multiples of this (wgpu COPY_BUFFER_ALIGNMENT is 4; vertices are 8 bytes).
     pub const ALIGN: u64 = 8;
 
@@ -3802,14 +3873,35 @@ pub mod gpu_arena {
 
         // Creates the new pages and writes everything queued; returns the number of writes.
         pub fn flush(&mut self, backend: &mut impl GpuBackend) -> usize {
-            let (requests, uploads) = self.take_uploads();
+            self.flush_budgeted(backend, u64::MAX)
+        }
+
+        // v6.0: like `flush`, but writes at most about `budget` bytes (at least one upload, so progress is certain);
+        // the rest stays queued in order and goes out on the next frames. v5.x pushed every queued upload in the
+        // frame the world loaded, thousands of `write_buffer` calls at once (a huge staging allocation and a long stall).
+        pub fn flush_budgeted(&mut self, backend: &mut impl GpuBackend, budget: u64) -> usize {
+            let (requests, mut uploads) = self.take_uploads();
             for r in &requests {
                 backend.create_page(r.kind, r.page, r.size);
             }
-            for u in &uploads {
+            let mut bytes = 0u64;
+            let mut count = 0;
+            while count < uploads.len() {
+                if count > 0 && bytes >= budget {
+                    break;
+                }
+                let u = &uploads[count];
                 backend.write(u.kind, u.page, u.offset, &u.data);
+                bytes += u.data.len() as u64;
+                count += 1;
             }
-            uploads.len()
+            // Nothing was queued meanwhile (`take_uploads` emptied the queue), so the rest simply goes back.
+            self.uploads = uploads.split_off(count);
+            count
+        }
+
+        pub fn queued_uploads(&self) -> usize {
+            self.uploads.len()
         }
 
         pub fn used_bytes(&self) -> u64 {
@@ -4056,6 +4148,24 @@ pub mod pipeline {
     }
 
     static ACTIVE: AtomicBool = AtomicBool::new(true);
+
+    // v6.0: does Horizon's renderer actually DRAW what this pipeline builds? In the pinned Horizon revision it does
+    // not: nothing reads `latest()` (the draw code still uses Horizon's own meshes). v5.x nevertheless re-meshed every
+    // section a second time on the mesher threads, copied the result into CPU arenas and uploaded it to the GPU every
+    // frame, for output that was never drawn: that duplicate work (plus a few hundred MiB of RAM / VRAM) is what made
+    // Windows builds crawl and then crash. Until a Horizon revision consumes the plan, the hooks stay idle.
+    // Developers can still exercise the full pipeline with the environment variable HOMIUM_EXPERIMENTAL_PIPELINE=1.
+    pub const RENDERER_CONSUMES_PLAN: bool = false;
+
+    fn experimental() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("HOMIUM_EXPERIMENTAL_PIPELINE").is_some_and(|v| v != "0"))
+    }
+
+    // True when the mesher / render hooks should do any work at all. One relaxed atomic load on the hot path.
+    pub fn engaged() -> bool {
+        (RENDERER_CONSUMES_PLAN || experimental()) && active()
+    }
 
     // The whole pipeline can be paused (the hooks then return immediately).
     pub fn set_active(on: bool) {
@@ -4360,8 +4470,8 @@ pub mod pipeline {
         state.frame = frame;
         state.terrain.begin_frame(frame);
         state.special.begin_frame(frame);
-        state.terrain.flush(backend);
-        state.special.flush(backend);
+        state.terrain.flush_budgeted(backend, gpu_arena::UPLOAD_BUDGET_BYTES);
+        state.special.flush_budgeted(backend, gpu_arena::UPLOAD_BUDGET_BYTES);
         stats::set_arena(
             state.terrain.used_bytes() + state.special.used_bytes(),
             state.terrain.capacity_bytes() + state.special.capacity_bytes(),
@@ -4580,6 +4690,12 @@ pub fn hud_lines(fps: f32) -> Vec<String> {
             stats::percent(s.arena_used, s.arena_capacity)
         ),
     ];
+    if !pipeline::engaged() {
+        // v6.0: the arena pipeline only runs when the renderer draws its output (see `pipeline::engaged`).
+        // Before the last line: that one is the arena gauge (hud.rs colours it).
+        let at = lines.len().saturating_sub(1);
+        lines.insert(at, "Standby: game draws its own meshes, 0 overhead".to_string());
+    }
     if let Some(status) = guard::status() {
         lines.push(status.to_string());
         lines.push("Click any option or press F9 to try again".to_string());
@@ -5172,6 +5288,60 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_is_idle_while_the_renderer_does_not_consume_it() {
+        // v6.0: the mesher / render / tables hooks return at once, whatever the options say.
+        assert!(!pipeline::RENDERER_CONSUMES_PLAN);
+        if std::env::var_os("HOMIUM_EXPERIMENTAL_PIPELINE").is_none() {
+            assert!(!pipeline::engaged());
+        }
+    }
+
+    #[test]
+    fn budgeted_flush_keeps_order_and_loses_nothing() {
+        struct Recorder(Vec<(u64, usize)>, usize);
+        impl gpu_arena::GpuBackend for Recorder {
+            fn create_page(&mut self, _: gpu_arena::BufferKind, _: u32, _: u64) {
+                self.1 += 1;
+            }
+            fn write(&mut self, _: gpu_arena::BufferKind, _: u32, offset: u64, data: &[u8]) {
+                self.0.push((offset, data.len()));
+            }
+        }
+        let mut arena = gpu_arena::Arena::new();
+        let mesh = vertex_pack::pack_mesh(&greedy_mesh::mesh_section(
+            &{
+                let mut s = Section::empty();
+                s.set(1, 1, 1, 1);
+                s
+            },
+            &Neighbors::default(),
+            &BlockProps::new(),
+            None,
+            true,
+            Execution::Sequential,
+        ));
+        for _ in 0..50 {
+            assert!(arena.alloc_mesh(&mesh).is_some());
+        }
+        let total = arena.queued_uploads();
+        assert_eq!(total, 100);
+        let mut rec = Recorder(Vec::new(), 0);
+        let mut written = 0;
+        let mut frames = 0;
+        while arena.queued_uploads() > 0 {
+            let n = arena.flush_budgeted(&mut rec, 1000);
+            assert!(n >= 1, "every frame makes progress");
+            assert!(n < total, "the budget spreads the uploads over several frames");
+            written += n;
+            frames += 1;
+            assert!(frames < 1000);
+        }
+        assert_eq!(written, total);
+        assert!(frames > 1);
+        assert_eq!(rec.0.len(), total);
+    }
+
+    #[test]
     fn v3_options_defaults_and_buttons() {
         assert_eq!(config::TOGGLES.len(), 11);
         assert_eq!(config::TOGGLES[config::ADAPTIVE_LOD].0, "adaptive_lod");
@@ -5185,7 +5355,7 @@ mod tests {
         assert!(buttons[config::TOGGLES.len()].starts_with("LOD distance:"), "{buttons:?}");
         assert!(buttons[config::TOGGLES.len() + 1].starts_with("Target FPS"), "{buttons:?}");
         assert!(buttons[config::TOGGLES.len() + 2].starts_with("Preset:"), "{buttons:?}");
-        assert_eq!(VERSION, "5.2.0");
+        assert_eq!(VERSION, "6.0.0");
     }
 
     #[test]
@@ -5388,7 +5558,7 @@ mod tests {
         pipeline::set_camera([0.0; 3]);
         // The F9 key and the HUD show the preset.
         presets::apply(1);
-        assert!(hud_lines(60.0)[0].starts_with("Horizon Rust Optimizer 5.2.0 [Balanced]"));
+        assert!(hud_lines(60.0)[0].starts_with("Horizon Rust Optimizer 6.0.0 [Balanced]"));
         assert!(hud_lines(60.0).iter().any(|l| l.starts_with("Adaptive LOD: OFF")));
         assert!(!cycle_preset().is_empty());
         assert_eq!(presets::current_name(), "Performance");

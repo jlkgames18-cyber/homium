@@ -9,6 +9,12 @@ fn horizon_rust_optimizer_tables(mesher: &crate::mesher::Mesher<'_>) {
     use crate::horizon_rust_optimizer as m;
     use std::sync::Mutex;
 
+    // v6.0: the tables only feed the optimizer pipeline; while it is idle this hook costs nothing (no global lock on
+    // every `Mesher::mesh` call of every worker thread).
+    if !m::pipeline::engaged() {
+        return;
+    }
+
     static CONFIGURED: Mutex<(usize, usize)> = Mutex::new((0, 0));
 
     let t = mesher.tables;
