@@ -20,6 +20,12 @@ on the render thread. Output that was never drawn, paid for with CPU time, hundr
   controllers are built in (Linux system packages installed), a debug / suspiciously small binary is never packaged,
   and the zip carries a README and (Windows) `Start-DX12/Vulkan/OpenGL.bat` launchers (`HORIZON_GRAPHICS_API`).
 
+* CI (build fix): the `git init` + `git remote add` + `git fetch` steps could not run because the remote URL was missing the slash
+  and the `$` (`https://github.com{ORG}/horizon.git` -> "URL rejected: Bad hostname", exit code 128). Clones now use `git init -b main`
+  (no more `master` hints), retry three times, and the Rust cache is restored after the clone so its key sees the Cargo.lock files.
+  `tools/horizon.py build` now runs `cargo build --release` (opt-level 3, thin LTO, 1 codegen unit) instead of the `fast` profile
+  and the binary is read from `target/horizon-cargo/release/`. Added `.gitignore`, `rustfmt` + `clippy` for horizon-mixins'
+  `rust-toolchain.toml`, long paths on Windows and `tools/pack_client.py` packaging.
 
 ## 5.2.0
 Stability release: fixes the "1 FPS, then crash" behaviour reported in game.

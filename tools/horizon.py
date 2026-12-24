@@ -159,7 +159,7 @@ def main():
             if args.features:
                 command.extend(["--features", args.features])
             if args.action == "build":
-                command.extend(["--profile", "fast"])
+                command.append("--release")  # cargo build --release (opt-level 3, thin LTO, 1 codegen unit)
             if args.action == "test":
                 command.extend(["game::example_mod::tests", "--", "--nocapture"])
             with lock(target.parent / (target.name + ".mod-template.lock")):
@@ -175,7 +175,7 @@ def main():
                 print(json.dumps(report), file=sys.stderr)
                 return result.returncode
             if args.action == "build":
-                report["binary"] = str(target / "fast" / ("horizon-client.exe" if os.name == "nt" else "horizon-client"))
+                report["binary"] = str(target / "release" / ("horizon-client.exe" if os.name == "nt" else "horizon-client"))
         print(json.dumps(report, indent=2))
         return 0
 
