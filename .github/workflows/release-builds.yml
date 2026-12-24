@@ -1,18 +1,41 @@
-name: Build Ready-to-Play Horizon Client
+name: Build Ready-to-Play Horizon Client (Homium)
 
+# Put this file at: .github/workflows/release-builds.yml
 on:
   release:
     types: [published]
+  push:
+    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      lto:
+        description: "LTO mode for cargo build --release (fat = max FPS, thin = faster / less RAM)"
+        type: choice
+        default: fat
+        options: [fat, thin]
+      upload_gofile:
+        description: "Upload the zip to GoFile and print the link in the job summary"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  HORIZON_REPO: horizon-rust/horizon
+  HORIZON_REV: ba6344a59cb9e755b730dcf02285fc0d33b97d3c
+  MIXINS_REPO: horizon-rust/horizon-mixins
+  MIXINS_REV: d9c83d7096b7ea5b83678da2efdfd6161f74997e
 
 jobs:
   build:
     name: Build (${{ matrix.os_name }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -27,16 +50,24 @@ jobs:
             out_name: Horizon-Homium-Linux.zip
 
     steps:
-      - name: Disable CRLF conversion
+      - name: Git settings (no CRLF conversion, long paths)
         shell: bash
         run: |
           git config --global core.autocrlf false
           git config --global core.eol lf
+          git config --global core.longpaths true
 
       - name: Checkout Homium
         uses: actions/checkout@v4
         with:
           path: homium
+
+      - name: Linux system packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libx11-dev libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev
 
       - name: Setup Rust 1.95.0
         uses: dtolnay/rust-toolchain@master
@@ -46,48 +77,70 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            horizon -> target
             horizon-mixins -> target
             homium -> target/horizon-cargo
-          key: ${{ matrix.os_name }}-fast-opt3
+          key: ${{ matrix.os_name }}-release-${{ github.event.inputs.lto || 'fat' }}
 
-      - name: Clone Pinned Horizon & Horizon-Mixins
+      # FIXED: the URL was "https://github.com{ORG}/horizon.git" (missing "/$"),
+      # which made git fail with "URL rejected: Bad hostname".
+      - name: Clone pinned Horizon & Horizon-Mixins
         shell: bash
         run: |
           set -euo pipefail
-          ORG="horizon-rust"
-          git init horizon
-          cd horizon
-          git remote add origin "https://github.com{ORG}/horizon.git"
-          git fetch --depth 1 origin ba6344a59cb9e755b730dcf02285fc0d33b97d3c
-          git checkout FETCH_HEAD
-          cd ..
 
-          git init horizon-mixins
-          cd horizon-mixins
-          git remote add origin "https://github.com{ORG}/horizon-mixins.git"
-          git fetch --depth 1 origin d9c83d7096b7ea5b83678da2efdfd6161f74997e
-          git checkout FETCH_HEAD
-          cd ..
+          clone_pinned () {
+            local repo="$1" rev="$2" dir="$3"
+            local url="https://github.com/${repo}.git"
+            rm -rf "$dir"
+            git init "$dir"
+            git -C "$dir" remote add origin "$url"
+            for attempt in 1 2 3 4; do
+              if git -C "$dir" fetch --depth 1 origin "$rev"; then
+                break
+              fi
+              if [ "$attempt" = "4" ]; then
+                echo "::error::Could not fetch $rev from $url"
+                exit 1
+              fi
+              echo "fetch failed (attempt $attempt), retrying..."
+              sleep $((attempt * 5))
+            done
+            git -C "$dir" checkout --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$rev"
+          }
 
-      - name: Stage & Build Horizon with Homium
+          clone_pinned "$HORIZON_REPO" "$HORIZON_REV" horizon
+          clone_pinned "$MIXINS_REPO" "$MIXINS_REV" horizon-mixins
+
+      - name: Fetch dependencies (locked)
         shell: bash
-        env:
-          CARGO_PROFILE_FAST_OPT_LEVEL: "3"
-          CARGO_PROFILE_FAST_LTO: "thin"
-          CARGO_PROFILE_FAST_CODEGEN_UNITS: "1"
-          CARGO_PROFILE_FAST_DEBUG: "0"
-          CARGO_PROFILE_FAST_STRIP: "symbols"
         run: |
           set -euo pipefail
           (cd horizon-mixins && cargo fetch --locked)
           (cd horizon && cargo fetch --locked)
+
+      # cargo build --release, maximum optimisation for the highest FPS.
+      # tools/horizon.py always runs `cargo build --release`, so the release profile
+      # is tuned through CARGO_PROFILE_RELEASE_* (the old CARGO_PROFILE_FAST_* variables
+      # referred to a profile that is never used).
+      - name: Stage, check & build Horizon with Homium (release)
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+          CARGO_PROFILE_RELEASE_LTO: ${{ github.event.inputs.lto || 'fat' }}
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_STRIP: "symbols"
+          CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "false"
+          CARGO_PROFILE_RELEASE_INCREMENTAL: "false"
+        run: |
+          set -euo pipefail
           cd homium
           python tools/horizon.py stage --horizon ../horizon
           python tools/horizon.py check --horizon ../horizon
@@ -104,9 +157,8 @@ jobs:
 
           FOUND_BIN=""
           for candidate in \
-            "homium/target/horizon-cargo/fast/$BIN_NAME" \
             "homium/target/horizon-cargo/release/$BIN_NAME" \
-            "homium/target/horizon-cargo/debug/$BIN_NAME"; do
+            "homium/target/horizon-cargo/fast/$BIN_NAME"; do
             if [ -f "$candidate" ]; then
               FOUND_BIN="$candidate"
               break
@@ -114,9 +166,9 @@ jobs:
           done
 
           if [ -z "$FOUND_BIN" ]; then
-            FOUND_BIN=$(find . -type f -name "$BIN_NAME" \
+            FOUND_BIN=$(find homium/target -type f -name "$BIN_NAME" \
               -not -path "*/deps/*" -not -path "*/build/*" \
-              -not -path "*/incremental/*" -not -path "./dist/*" \
+              -not -path "*/incremental/*" -not -path "*/debug/*" \
               2>/dev/null | head -n 1 || true)
           fi
 
@@ -133,7 +185,7 @@ jobs:
           import os, zipfile
           bin_name = os.environ["BIN_NAME"]
           out_name = os.environ["OUT_NAME"]
-          with zipfile.ZipFile(os.path.join("dist", out_name), "w", zipfile.ZIP_DEFLATED) as z:
+          with zipfile.ZipFile(os.path.join("dist", out_name), "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
               info = zipfile.ZipInfo(bin_name)
               info.compress_type = zipfile.ZIP_DEFLATED
               info.external_attr = 0o755 << 16
@@ -152,7 +204,27 @@ jobs:
           if-no-files-found: error
 
       - name: Upload to GitHub Release
-        if: github.event_name == 'release'
+        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: dist/${{ matrix.out_name }}
+
+      # Uploads the zip to GoFile and prints the download link in the job summary.
+      - name: Upload to GoFile
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.upload_gofile == 'true'
+        continue-on-error: true
+        shell: bash
+        env:
+          OUT_NAME: ${{ matrix.out_name }}
+          OS_NAME: ${{ matrix.os_name }}
+        run: |
+          set -euo pipefail
+          resp=$(curl -fsS --retry 3 -F "file=@dist/${OUT_NAME}" "https://upload.gofile.io/uploadfile")
+          echo "$resp"
+          link=$(RESP="$resp" python -c "import json,os; d=json.loads(os.environ['RESP']); print(d['data']['downloadPage'])")
+          echo "GoFile link ($OS_NAME): $link"
+          {
+            echo "### GoFile download - ${OS_NAME}"
+            echo ""
+            echo "${link}"
+          } >> "$GITHUB_STEP_SUMMARY"
